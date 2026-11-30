@@ -488,14 +488,17 @@ proc ensureChannel*(
 proc removeChannel*(
     rm: ReliabilityManager, channelId: SdsChannelID
 ): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+  ## Drops persisted state even if the channel has not been loaded.
+  if channelId.len == 0:
+    return err(ReliabilityError.reInvalidArgument)
   try:
     await rm.lock.acquire()
     try:
       try:
+        (await rm.dropChannelFromPersistence(channelId)).isOkOr:
+          return err(error)
         if channelId in rm.channels:
           let channel = rm.channels[channelId]
-          (await rm.dropChannelFromPersistence(channelId)).isOkOr:
-            return err(error)
           channel.outgoingBuffer.setLen(0)
           channel.incomingBuffer.clear()
           channel.messageHistory.clear()
