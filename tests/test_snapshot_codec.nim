@@ -172,8 +172,8 @@ suite "snapshot codec — ChannelMeta":
       ProtobufError(kind: ProtobufErrorKind.DecodeFailure, error: ProtoError.VarintDecode)
     check:
       decoded.isErr
-      decodeError.kind == ProtobufErrorKind.UnsupportedVersion
-      decodeError.version == 999'u32
+      decodeError.kind == ProtobufErrorKind.UnsupportedVersion and
+        decodeError.version == 999'u32
 
 suite "snapshot codec — ChannelData":
   test "empty channel data round-trips":
