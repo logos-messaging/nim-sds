@@ -42,6 +42,24 @@ extern "C" {
 // base64-encoded message, or message: null when metadata was consumed without
 // an application payload.
 
+// When a request fails, the callback receives RET_ERR and a JSON object:
+//   {"code":"not_sds","message":"error processing unwrap request: reDeserializationError"}
+// Match on code; the message text may change. The codes are:
+//   not_sds                The unwrapped payload is not an SDS message. Unwrap
+//                          also returns this code when it fails unexpectedly.
+//   message_rejected       The authorizer rejected the unwrapped message.
+//   authorization_failed   The authorizer returned SDS_AUTHORIZATION_ERROR.
+//   invalid_argument       An argument is invalid, for example an empty message,
+//                          an empty channel ID or a negative syncMessageIntervalMs.
+//   message_too_large      The message to wrap exceeds the maximum size.
+//   persistence_error      The persistence callback returned RET_ERR.
+//   serialization_error    SDS could not encode a message or its metadata.
+//   deserialization_error  SDS could not decode data other than an unwrapped payload.
+//   out_of_memory          sds_create could not allocate the reliability manager.
+//   internal_error         Any other failure inside SDS.
+// nim-ffi reports some failures itself, for example an invalid ctx, as plain
+// text. Treat an error that is not JSON as internal_error.
+
 // Synchronous provider invoked by SDS-R to fetch a retrieval hint for a
 // message id. The implementation allocates `*hint` with malloc (and sets
 // `*hintLen`); the library takes ownership and frees it with free().

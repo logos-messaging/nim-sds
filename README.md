@@ -102,6 +102,34 @@ completed; a successful `sds_destroy` also ends its lifetime. If either call
 fails, retain the affected callback state.
 See `library/libsds.h` for the C API contract.
 
+## Error responses
+
+When a libsds request fails, the host callback receives `RET_ERR` and a JSON
+object with a stable `code` and a human-readable `message`:
+
+```json
+{"code":"not_sds","message":"error processing unwrap request: reDeserializationError"}
+```
+
+Hosts match on `code`; the `message` text may change.
+
+| Code | Meaning |
+|------|---------|
+| `not_sds` | The unwrapped payload is not an SDS message. Unwrap also returns this code when it fails unexpectedly. |
+| `message_rejected` | The authorizer rejected the unwrapped message. |
+| `authorization_failed` | The authorizer returned an error. |
+| `invalid_argument` | An argument is invalid, for example an empty message, an empty channel ID or a negative `syncMessageIntervalMs`. |
+| `message_too_large` | The message to wrap exceeds the maximum size. |
+| `persistence_error` | The persistence callback failed. |
+| `serialization_error` | SDS could not encode a message or its metadata. |
+| `deserialization_error` | SDS could not decode data other than an unwrapped payload. |
+| `out_of_memory` | `sds_create` could not allocate the reliability manager. |
+| `internal_error` | Any other failure inside SDS. |
+
+nim-ffi reports some failures itself as plain text, for example an invalid
+context. Treat an error that is not JSON as `internal_error`. Per-channel errors
+in a `sds_tick` result are not error responses and carry no code.
+
 ## Prerequisites
 
 - [Nix](https://nixos.org/download/) package manager
