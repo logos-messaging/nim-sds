@@ -26,6 +26,7 @@ func errorCode*(error: ReliabilityError): SdsErrorCode =
   of ReliabilityError.rePersistenceError: SdsErrorCode.persistenceError
   of ReliabilityError.reMessageRejected: SdsErrorCode.messageRejected
   of ReliabilityError.reAuthorizationError: SdsErrorCode.authorizationFailed
+  of ReliabilityError.reChannelLoadCorrupt: SdsErrorCode.channelLoadCorrupt
 
 proc errorNode*(code: SdsErrorCode, message: string): JsonNode =
   ## Returns a JsonNode so that callers can add fields before serializing.
@@ -45,6 +46,14 @@ proc unwrapErrorResponse*(error: ReliabilityError): string =
   if error == ReliabilityError.reDeserializationError:
     return errorResponse(SdsErrorCode.notSds, context & ": " & $error)
   reliabilityErrorResponse(error, context)
+
+proc channelLoadCorruptResponse*(channelId: SdsChannelID): string =
+  var node = errorNode(
+    SdsErrorCode.channelLoadCorrupt, "persisted channel data could not be decoded"
+  )
+  # Channel identifiers are wire bytes and need not be valid UTF-8.
+  node["channelIdBase64"] = %encode(channelId)
+  $node
 
 proc toJsonHook(event: TickEvent): JsonNode =
   result = newJObject()

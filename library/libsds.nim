@@ -372,10 +372,6 @@ proc sdsCreate*(
 ################################################################################
 ### Async methods — each runs its body on the worker thread.
 
-proc channelLoadCorruptResponse(channelId: SdsChannelID): string =
-  # Channel identifiers are wire bytes and need not be valid UTF-8.
-  $(%*{"code": "channel_load_corrupt", "channelIdBase64": encode($channelId)})
-
 proc sdsWrapOutgoingMessage*(
     rm: ReliabilityManager, req: SdsWrapRequest
 ): Future[Result[SdsWrapResponse, string]] {.ffi.} =
@@ -419,7 +415,11 @@ proc sdsUnwrapReceivedMessage*(
     if error == ReliabilityError.reChannelLoadCorrupt:
       # Bootstrap only runs after wire decoding and the configured authorizer.
       let channelId = wire.extractChannelId(req.message).valueOr:
-        return err("could not identify corrupt SDS channel")
+        return err(
+          errorResponse(
+            SdsErrorCode.internalError, "could not identify corrupt SDS channel"
+          )
+        )
       return err(channelLoadCorruptResponse(channelId))
     return err(unwrapErrorResponse(error))
 

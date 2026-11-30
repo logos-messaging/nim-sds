@@ -25,6 +25,7 @@ suite "libsds error responses":
       ReliabilityError.rePersistenceError: SdsErrorCode.persistenceError,
       ReliabilityError.reMessageRejected: SdsErrorCode.messageRejected,
       ReliabilityError.reAuthorizationError: SdsErrorCode.authorizationFailed,
+      ReliabilityError.reChannelLoadCorrupt: SdsErrorCode.channelLoadCorrupt,
     ]
 
     for error in ReliabilityError:
@@ -46,6 +47,15 @@ suite "libsds error responses":
       response["code"].getStr() == "message_rejected"
       response["message"].getStr() ==
         "error processing unwrap request: reMessageRejected"
+
+  test "channelLoadCorruptResponse carries code, message and channelIdBase64":
+    let response = parseJson(channelLoadCorruptResponse("channel\x00id"))
+
+    check:
+      response.len == 3
+      response["code"].getStr() == "channel_load_corrupt"
+      response["message"].getStr() == "persisted channel data could not be decoded"
+      response["channelIdBase64"].getStr() == "Y2hhbm5lbABpZA=="
 
   test "other deserialization errors keep deserialization_error":
     let response = parseJson(
