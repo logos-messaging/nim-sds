@@ -419,7 +419,7 @@ suite "Persistence: failure policy":
     let rm = newReliabilityManager(participantId = "alice", persistence = persistence).get()
     let loaded = await rm.ensureChannel(testChannel)
     check:
-      loaded.isErr() and loaded.error == ReliabilityError.reChannelLoadCorrupt
+      loaded.isErr() and loaded.error == SdsErrorCode.channelLoadCorrupt
       testChannel notin rm.channels
       testChannel in store.lamports
       store.dropChannelCalls.getOrDefault(testChannel) == 0

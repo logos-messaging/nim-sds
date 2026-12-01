@@ -397,7 +397,7 @@ proc sdsRemoveChannel*(
     rm: ReliabilityManager, req: SdsChannelRequest
 ): Future[Result[string, string]] {.ffi.} =
   (await rm.removeChannel(req.channelId)).isOkOr:
-    return err("error removing SDS channel: " & $error)
+    return err(reliabilityErrorResponse(error, "error removing SDS channel"))
   return ok("")
 
 proc sdsTick*(rm: ReliabilityManager): Future[Result[string, string]] {.ffi.} =
