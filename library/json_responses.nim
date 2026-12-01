@@ -16,28 +16,29 @@ type SdsErrorCode* {.pure.} = enum
   persistenceError = "persistence_error"
 
 func errorCode*(error: ReliabilityError): SdsErrorCode =
-  case error
-  of ReliabilityError.reInvalidArgument: SdsErrorCode.invalidArgument
-  of ReliabilityError.reOutOfMemory: SdsErrorCode.outOfMemory
-  of ReliabilityError.reInternalError: SdsErrorCode.internalError
-  of ReliabilityError.reSerializationError: SdsErrorCode.serializationError
-  of ReliabilityError.reDeserializationError: SdsErrorCode.deserializationError
-  of ReliabilityError.reMessageTooLarge: SdsErrorCode.messageTooLarge
-  of ReliabilityError.rePersistenceError: SdsErrorCode.persistenceError
-  of ReliabilityError.reMessageRejected: SdsErrorCode.messageRejected
-  of ReliabilityError.reAuthorizationError: SdsErrorCode.authorizationFailed
-  of ReliabilityError.reChannelLoadCorrupt: SdsErrorCode.channelLoadCorrupt
+  return
+    case error
+    of ReliabilityError.reInvalidArgument: SdsErrorCode.invalidArgument
+    of ReliabilityError.reOutOfMemory: SdsErrorCode.outOfMemory
+    of ReliabilityError.reInternalError: SdsErrorCode.internalError
+    of ReliabilityError.reSerializationError: SdsErrorCode.serializationError
+    of ReliabilityError.reDeserializationError: SdsErrorCode.deserializationError
+    of ReliabilityError.reMessageTooLarge: SdsErrorCode.messageTooLarge
+    of ReliabilityError.rePersistenceError: SdsErrorCode.persistenceError
+    of ReliabilityError.reMessageRejected: SdsErrorCode.messageRejected
+    of ReliabilityError.reAuthorizationError: SdsErrorCode.authorizationFailed
+    of ReliabilityError.reChannelLoadCorrupt: SdsErrorCode.channelLoadCorrupt
 
 proc errorNode*(code: SdsErrorCode, message: string): JsonNode =
   ## Returns a JsonNode so that callers can add fields before serializing.
-  %*{"code": $code, "message": message}
+  return %*{"code": $code, "message": message}
 
 proc errorResponse*(code: SdsErrorCode, message: string): string =
-  $errorNode(code, message)
+  return $errorNode(code, message)
 
 proc reliabilityErrorResponse*(error: ReliabilityError, context: string): string =
   # Bindings still match the error's name in the message.
-  errorResponse(errorCode(error), context & ": " & $error)
+  return errorResponse(errorCode(error), context & ": " & $error)
 
 proc unwrapErrorResponse*(error: ReliabilityError): string =
   const context = "error processing unwrap request"
@@ -45,7 +46,7 @@ proc unwrapErrorResponse*(error: ReliabilityError): string =
   # reported as not_sds too.
   if error == ReliabilityError.reDeserializationError:
     return errorResponse(SdsErrorCode.notSds, context & ": " & $error)
-  reliabilityErrorResponse(error, context)
+  return reliabilityErrorResponse(error, context)
 
 proc channelLoadCorruptResponse*(channelId: SdsChannelID): string =
   var node = errorNode(
@@ -53,7 +54,7 @@ proc channelLoadCorruptResponse*(channelId: SdsChannelID): string =
   )
   # Channel identifiers are wire bytes and need not be valid UTF-8.
   node["channelIdBase64"] = %encode(channelId)
-  $node
+  return $node
 
 proc toJsonHook(event: TickEvent): JsonNode =
   result = newJObject()
@@ -70,13 +71,17 @@ proc toJsonHook(tick: TickResult): JsonNode =
     result["error"] = toJson($tick.error.get())
 
 proc tickResponse*(tick: TickResult): string =
-  $toJson(tick)
+  return $toJson(tick)
 
 proc unwrapResponse*(
     message: Option[seq[byte]], missingDeps: seq[HistoryEntry], channelId: SdsChannelID
 ): string =
   var node = newJObject()
-  node["message"] = if message.isSome(): %*encode(message.get()) else: newJNull()
+  node["message"] =
+    if message.isSome():
+      %*encode(message.get())
+    else:
+      newJNull()
   node["channelId"] = %*channelId
   var missingDepsNode = newJArray()
   for dep in missingDeps:
@@ -85,4 +90,4 @@ proc unwrapResponse*(
     depNode["retrievalHint"] = %*encode(dep.retrievalHint)
     missingDepsNode.add(depNode)
   node["missingDeps"] = missingDepsNode
-  $node
+  return $node
