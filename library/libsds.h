@@ -35,6 +35,7 @@ extern "C" {
 //                          "missingDeps":[{"messageId":"0xaaa","retrievalHint":"aGludA=="}]}
 //   repair_ready          {"eventType":"repair_ready","message":[10,4,116,101,115,116],"channelId":"my-chat"}
 
+// sds_remove_channel deletes a channel's persisted state and evicts it from memory.
 // sds_ensure_channel loads a channel for periodic monitoring. sds_tick returns
 // a JSON array containing channelId and a base64-encoded payload for due
 // publications, or channelId and error for a failed channel. Unwrap returns a

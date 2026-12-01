@@ -403,6 +403,32 @@ suite "Persistence: failure policy":
     check res.isErr()
     check res.error == ReliabilityError.rePersistenceError
 
+  asyncTest "corrupt channel stays uncached until the caller clears persisted state":
+    let store = newInMemoryStore()
+    store.lamports[testChannel] = 42
+    var persistence = newInMemoryPersistence(store)
+    persistence.loadChannelWithStatus = proc(
+        channelId: SdsChannelID
+    ): Future[Result[ChannelData, ChannelLoadError]] {.async: (raises: []).} =
+      if channelId in store.lamports:
+        return err(ChannelLoadError(
+          kind: ChannelLoadErrorKind.CorruptData, detail: "injected corrupt channel data"
+        ))
+      return ok(ChannelData.init())
+
+    let rm = newReliabilityManager(participantId = "alice", persistence = persistence).get()
+    let loaded = await rm.ensureChannel(testChannel)
+    check:
+      loaded.isErr() and loaded.error == ReliabilityError.reChannelLoadCorrupt
+      testChannel notin rm.channels
+      testChannel in store.lamports
+      store.dropChannelCalls.getOrDefault(testChannel) == 0
+
+    check (await persistence.dropChannel(testChannel)).isOk()
+    check (await rm.ensureChannel(testChannel)).isOk()
+    check testChannel in rm.channels
+    await rm.cleanup()
+
   asyncTest "saveChannelMeta failure during send does NOT surface — non-fatal policy":
     # PLAN §8: persistence failures during foreground ops are logged but
     # MUST NOT abort the op. The in-memory state is the source of truth;

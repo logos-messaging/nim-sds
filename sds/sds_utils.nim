@@ -436,9 +436,17 @@ proc getOrCreateChannel*(
           rm.config.bloomFilterCapacity, rm.config.bloomFilterErrorRate
         )
       )
-      let data = (await rm.persistence.loadChannel(channelId)).valueOr:
-        warn "persistence operation failed", cause = error
-        return err(ReliabilityError.rePersistenceError)
+      let data =
+        if rm.persistence.loadChannelWithStatus.isNil():
+          (await rm.persistence.loadChannel(channelId)).valueOr:
+            warn "persistence operation failed", cause = error
+            return err(ReliabilityError.rePersistenceError)
+        else:
+          (await rm.persistence.loadChannelWithStatus(channelId)).valueOr:
+            warn "persistence operation failed", cause = error.detail
+            if error.kind == ChannelLoadErrorKind.CorruptData:
+              return err(ReliabilityError.reChannelLoadCorrupt)
+            return err(ReliabilityError.rePersistenceError)
 
       channel.lamportTimestamp = data.meta.lamportTimestamp
       # Backend contract: messageHistory MUST be ordered oldest-first.
@@ -480,14 +488,17 @@ proc ensureChannel*(
 proc removeChannel*(
     rm: ReliabilityManager, channelId: SdsChannelID
 ): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+  ## Drops persisted state even if the channel has not been loaded.
+  if channelId.len == 0:
+    return err(ReliabilityError.reInvalidArgument)
   try:
     await rm.lock.acquire()
     try:
       try:
+        (await rm.dropChannelFromPersistence(channelId)).isOkOr:
+          return err(error)
         if channelId in rm.channels:
           let channel = rm.channels[channelId]
-          (await rm.dropChannelFromPersistence(channelId)).isOkOr:
-            return err(error)
           channel.outgoingBuffer.setLen(0)
           channel.incomingBuffer.clear()
           channel.messageHistory.clear()
