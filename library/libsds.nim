@@ -219,7 +219,7 @@ proc ffiPersistence(): Persistence =
     let loaded = invokePersistence(PersistenceOperation.LoadChannel, $channelId, [])
     if loaded.isErr():
       return err(ChannelLoadError(
-        kind: ChannelLoadErrorKind.BackendFailure, detail: loaded.error
+        kind: ChannelLoadErrorKind.BackendFailure, detail: "could not load SDS channel: " & loaded.error
       ))
 
     try:
@@ -247,7 +247,7 @@ proc ffiPersistence(): Persistence =
       return ok(channel)
     except CatchableError as exc:
       return err(ChannelLoadError(
-        kind: ChannelLoadErrorKind.InvalidResponse, detail: exc.msg
+        kind: ChannelLoadErrorKind.InvalidResponse, detail: "failed to load persisted SDS channel: " & exc.msg
       ))
 
   result.dropChannel = proc(
