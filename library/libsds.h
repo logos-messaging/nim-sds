@@ -38,15 +38,17 @@ extern "C" {
 // sds_remove_channel deletes a channel's persisted state and evicts it from memory.
 // sds_ensure_channel loads a channel for periodic monitoring. sds_tick returns
 // a JSON array containing channelId and a base64-encoded payload for due
-// publications, or channelId and error for a failed channel. Unwrap returns a
-// base64-encoded message, or message: null when metadata was consumed without
-// an application payload.
+// publications, or channelId and an error code (listed below) for a failed
+// channel. Unwrap returns a base64-encoded message, or message: null when
+// metadata was consumed without an application payload.
 
 // When a request fails, the callback receives RET_ERR and a JSON object:
-//   {"code":"not_sds","message":"error processing unwrap request: reDeserializationError"}
+//   {"code":"not_sds","message":"error processing unwrap request: notSds"}
 // Match on code; the message text may change. The codes are:
-//   not_sds                The unwrapped payload is not an SDS message. Unwrap
-//                          also returns this code when it fails unexpectedly.
+//   not_sds                The unwrapped payload is not an SDS message.
+//   channel_load_corrupt   Persisted channel data could not be decoded. The
+//                          object also carries channelIdBase64, the channel ID
+//                          in base64.
 //   message_rejected       The authorizer rejected the unwrapped message.
 //   authorization_failed   The authorizer returned SDS_AUTHORIZATION_ERROR.
 //   invalid_argument       An argument is invalid, for example an empty message,
@@ -54,7 +56,8 @@ extern "C" {
 //   message_too_large      The message to wrap exceeds the maximum size.
 //   persistence_error      The persistence callback returned RET_ERR.
 //   serialization_error    SDS could not encode a message or its metadata.
-//   deserialization_error  SDS could not decode data other than an unwrapped payload.
+//   deserialization_error  SDS could not decode data other than an unwrapped
+//                          payload, or unwrap failed unexpectedly.
 //   out_of_memory          sds_create could not allocate the reliability manager.
 //   internal_error         Any other failure inside SDS.
 // nim-ffi reports some failures itself, for example an invalid ctx, as plain

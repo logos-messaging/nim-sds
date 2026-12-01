@@ -4,12 +4,12 @@ import ./rolling_bloom_filter
 import
   ./types/[
     sds_message_id, history_entry, sds_message, unacknowledged_message,
-    incoming_message, reliability_error, callbacks, app_callbacks, reliability_config,
+    incoming_message, sds_error_code, callbacks, app_callbacks, reliability_config,
     repair_entry, channel_context, reliability_manager,
   ]
 export
   sds_message_id, history_entry, sds_message, unacknowledged_message, incoming_message,
-  reliability_error, callbacks, app_callbacks, reliability_config, repair_entry,
+  sds_error_code, callbacks, app_callbacks, reliability_config, repair_entry,
   channel_context, reliability_manager
 
 proc defaultConfig*(): ReliabilityConfig =
@@ -139,7 +139,7 @@ proc tryUpdateHistory*(
 
 proc dropChannelFromPersistence*(
     rm: ReliabilityManager, channelId: SdsChannelID
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Wipes all persisted state for a channel via a single backend call.
   ## Called by removeChannel / resetReliabilityManager before they clear
   ## in-memory state. Backend executes the wipe in one transaction.
@@ -149,7 +149,7 @@ proc dropChannelFromPersistence*(
   ## us to confirm a disk wipe; we cannot silently lie). See PLAN §8.
   (await rm.persistence.dropChannel(channelId)).isOkOr:
     warn "persistence operation failed", cause = error
-    return err(ReliabilityError.rePersistenceError)
+    return err(SdsErrorCode.persistenceError)
   ok()
 
 proc cleanup*(rm: ReliabilityManager) {.async: (raises: []).} =
@@ -200,7 +200,7 @@ proc cleanBloomFilter*(
 
 proc addToHistory*(
     rm: ReliabilityManager, msg: SdsMessage, channelId: SdsChannelID
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Inserts a delivered message into the channel's history map, evicts
   ## the eldest entries past `maxMessageHistory`, and queues the resulting
   ## append+evict on the channel's pending-history queue. Does NOT issue
@@ -230,11 +230,11 @@ proc addToHistory*(
   except CatchableError:
     error "Failed to add to history",
       channelId = channelId, msgId = msg.messageId, error = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc updateLamportTimestamp*(
     rm: ReliabilityManager, msgTs: int64, channelId: SdsChannelID
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Pure in-memory update (phase 2B). The new lamport value is captured
   ## by the op-end `trySaveMeta` issued by the calling protocol op; no
   ## per-mutation persistence call here.
@@ -246,7 +246,7 @@ proc updateLamportTimestamp*(
   except CatchableError:
     error "Failed to update lamport timestamp",
       channelId = channelId, msgTs = msgTs, error = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc newHistoryEntry*(
     messageId: SdsMessageID, retrievalHint: seq[byte] = @[]
@@ -313,7 +313,7 @@ proc isInResponseGroup*(
 
 proc getRecentHistoryEntries*(
     rm: ReliabilityManager, n: int, channelId: SdsChannelID
-): Future[Result[seq[HistoryEntry], ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[seq[HistoryEntry], SdsErrorCode]] {.async: (raises: []).} =
   ## Get recent history entries for sending in causal history.
   ## Populates retrieval hints and senderId (SDS-R) for each entry.
   try:
@@ -340,7 +340,7 @@ proc getRecentHistoryEntries*(
   except CatchableError:
     error "Failed to get recent history entries",
       channelId = channelId, n = n, error = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc checkDependencies*(
     rm: ReliabilityManager, deps: seq[HistoryEntry], channelId: SdsChannelID
@@ -416,7 +416,7 @@ proc getIncomingBuffer*(
 
 proc getOrCreateChannel*(
     rm: ReliabilityManager, channelId: SdsChannelID
-): Future[Result[ChannelContext, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[ChannelContext, SdsErrorCode]] {.async: (raises: []).} =
   ## Returns the channel context, creating and bootstrapping it from the
   ## persistence backend if it does not yet exist in memory. The bloom filter
   ## is rebuilt deterministically from the loaded message history rather than
@@ -428,7 +428,7 @@ proc getOrCreateChannel*(
   ## PLAN §8.
   if channelId.len == 0:
     error "Cannot create SDS channel with empty ID"
-    return err(ReliabilityError.reInvalidArgument)
+    return err(SdsErrorCode.invalidArgument)
   try:
     if channelId notin rm.channels:
       let channel = ChannelContext.new(
@@ -440,13 +440,13 @@ proc getOrCreateChannel*(
         if rm.persistence.loadChannelWithStatus.isNil():
           (await rm.persistence.loadChannel(channelId)).valueOr:
             warn "persistence operation failed", cause = error
-            return err(ReliabilityError.rePersistenceError)
+            return err(SdsErrorCode.persistenceError)
         else:
           (await rm.persistence.loadChannelWithStatus(channelId)).valueOr:
             warn "persistence operation failed", cause = error.detail
             if error.kind == ChannelLoadErrorKind.CorruptData:
-              return err(ReliabilityError.reChannelLoadCorrupt)
-            return err(ReliabilityError.rePersistenceError)
+              return err(SdsErrorCode.channelLoadCorrupt)
+            return err(SdsErrorCode.persistenceError)
 
       channel.lamportTimestamp = data.meta.lamportTimestamp
       # Backend contract: messageHistory MUST be ordered oldest-first.
@@ -467,11 +467,11 @@ proc getOrCreateChannel*(
   except CatchableError:
     error "Failed to get or create channel",
       channelId = channelId, error = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc ensureChannel*(
     rm: ReliabilityManager, channelId: SdsChannelID
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   try:
     await rm.lock.acquire()
     try:
@@ -483,14 +483,14 @@ proc ensureChannel*(
   except CatchableError:
     error "Failed to ensure channel (lock)",
       channelId = channelId, msg = getCurrentExceptionMsg()
-    return err(ReliabilityError.reInternalError)
+    return err(SdsErrorCode.internalError)
 
 proc removeChannel*(
     rm: ReliabilityManager, channelId: SdsChannelID
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Drops persisted state even if the channel has not been loaded.
   if channelId.len == 0:
-    return err(ReliabilityError.reInvalidArgument)
+    return err(SdsErrorCode.invalidArgument)
   try:
     await rm.lock.acquire()
     try:
@@ -511,10 +511,10 @@ proc removeChannel*(
       except CatchableError:
         error "Failed to remove channel",
           channelId = channelId, msg = getCurrentExceptionMsg()
-        return err(ReliabilityError.reInternalError)
+        return err(SdsErrorCode.internalError)
     finally:
       rm.lock.release()
   except CatchableError:
     error "Failed to remove channel (lock)",
       channelId = channelId, msg = getCurrentExceptionMsg()
-    return err(ReliabilityError.reInternalError)
+    return err(SdsErrorCode.internalError)

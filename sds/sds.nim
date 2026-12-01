@@ -9,17 +9,17 @@ const periodicSyncMessageID = "sds-periodic-sync"
 type TickEvent* = object
   channelId*: SdsChannelID
   payload*: seq[byte]
-  error*: Option[ReliabilityError]
+  error*: Option[SdsErrorCode]
 
 type TickResult* = object
   events*: seq[TickEvent]
-  error*: Option[ReliabilityError]
+  error*: Option[SdsErrorCode]
 
-proc randomSyncJitter(interval: times.Duration): Result[times.Duration, ReliabilityError] =
+proc randomSyncJitter(interval: times.Duration): Result[times.Duration, SdsErrorCode] =
   var randomBytes: array[8, byte]
   if not urandom(randomBytes):
     error "Failed to generate sync jitter"
-    return err(ReliabilityError.reInternalError)
+    return err(SdsErrorCode.internalError)
   var randomValue: uint64
   for b in randomBytes:
     randomValue = (randomValue shl 8) or uint64(b)
@@ -31,7 +31,7 @@ proc newReliabilityManager*(
     participantId: SdsParticipantID,
     config: ReliabilityConfig = defaultConfig(),
     persistence: Persistence = noOpPersistence(),
-): Result[ReliabilityManager, ReliabilityError] =
+): Result[ReliabilityManager, SdsErrorCode] =
   ## Creates a new multi-channel ReliabilityManager.
   ## `participantId` is REQUIRED (see `ReliabilityManager.new`).
   ## `persistence` defaults to a no-op backend; supply a real one to durably
@@ -41,7 +41,7 @@ proc newReliabilityManager*(
     return ok(rm)
   except Exception:
     error "Failed to create ReliabilityManager", msg = getCurrentExceptionMsg()
-    return err(ReliabilityError.reOutOfMemory)
+    return err(SdsErrorCode.outOfMemory)
 
 proc isAcknowledged*(
     msg: UnacknowledgedMessage,
@@ -58,7 +58,7 @@ proc isAcknowledged*(
 
 proc reviewAckStatus(
     rm: ReliabilityManager, msg: SdsMessage
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   try:
     var rbf: Option[RollingBloomFilter]
     if msg.bloomFilter.len > 0:
@@ -105,7 +105,7 @@ proc reviewAckStatus(
     ok()
   except CatchableError:
     error "Failed to review ack status", msg = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc wrapMessage(
     rm: ReliabilityManager,
@@ -113,12 +113,12 @@ proc wrapMessage(
     messageId: SdsMessageID,
     channelId: SdsChannelID,
     lockHeld: bool = false,
-): Future[Result[seq[byte], ReliabilityError]] {.async: (raises: []), gcsafe.} =
+): Future[Result[seq[byte], SdsErrorCode]] {.async: (raises: []), gcsafe.} =
   ## Wraps an outgoing message with reliability metadata.
   ## `lockHeld` is set only by tick, which holds the lock across scheduling.
   let isSync = message.len == 0
   if message.len > MaxMessageSize:
-    return err(ReliabilityError.reMessageTooLarge)
+    return err(SdsErrorCode.messageTooLarge)
 
   try:
     if not lockHeld:
@@ -137,7 +137,7 @@ proc wrapMessage(
         let bfResult = serializeBloomFilter(channel.bloomFilter.filter)
         if bfResult.isErr():
           error "Failed to serialize bloom filter", channelId = channelId
-          return err(ReliabilityError.reSerializationError)
+          return err(SdsErrorCode.serializationError)
 
         # Try unsent requests first, then least-recently attempted requests.
         # Keep retry priority separate from the original expiry deadline.
@@ -225,23 +225,23 @@ proc wrapMessage(
       except CatchableError:
         error "Failed to wrap message",
           channelId = channelId, msg = getCurrentExceptionMsg()
-        return err(ReliabilityError.reSerializationError)
+        return err(SdsErrorCode.serializationError)
     finally:
       if not lockHeld:
         rm.lock.release()
   except CatchableError:
     error "Failed to wrap message (lock)",
       channelId = channelId, msg = getCurrentExceptionMsg()
-    return err(ReliabilityError.reSerializationError)
+    return err(SdsErrorCode.serializationError)
 
 proc wrapOutgoingMessage*(
     rm: ReliabilityManager,
     message: seq[byte],
     messageId: SdsMessageID,
     channelId: SdsChannelID,
-): Future[Result[seq[byte], ReliabilityError]] {.async: (raises: []), gcsafe.} =
+): Future[Result[seq[byte], SdsErrorCode]] {.async: (raises: []), gcsafe.} =
   if message.len == 0:
-    return err(ReliabilityError.reInvalidArgument)
+    return err(SdsErrorCode.invalidArgument)
   return await wrapMessage(rm, message, messageId, channelId)
 
 proc tick*(rm: ReliabilityManager): Future[TickResult] {.
@@ -267,7 +267,7 @@ proc tick*(rm: ReliabilityManager): Future[TickResult] {.
         let channel = rm.channels[channelId]
         let interval = rm.config.syncMessageInterval
         if interval <= initDuration():
-          events.add(TickEvent(channelId: channelId, error: some(ReliabilityError.reInvalidArgument)))
+          events.add(TickEvent(channelId: channelId, error: some(SdsErrorCode.invalidArgument)))
           continue
         if not channel.syncJitterInitialized:
           let jitter = randomSyncJitter(interval)
@@ -301,12 +301,12 @@ proc tick*(rm: ReliabilityManager): Future[TickResult] {.
         rm.lock.release()
   except CatchableError:
     error "Failed to tick SDS channels", msg = getCurrentExceptionMsg()
-    return TickResult(events: events, error: some(ReliabilityError.reInternalError))
+    return TickResult(events: events, error: some(SdsErrorCode.internalError))
   return TickResult(events: events)
 
 proc processIncomingBuffer(
     rm: ReliabilityManager, channelId: SdsChannelID
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Cascade-deliver any buffered messages whose dependencies are now met.
   ## Each `addToHistory` call queues its append/evict on the channel's
   ## pending-history queue; the *caller* (a public protocol op) issues
@@ -363,7 +363,7 @@ proc processIncomingBuffer(
   except CatchableError:
     error "Failed to process incoming buffer",
       channelId = channelId, msg = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc queueMissingRepairs(
     rm: ReliabilityManager, channel: ChannelContext,
@@ -390,26 +390,26 @@ proc unwrapReceivedMessage*(
         missingDeps: seq[HistoryEntry],
         channelId: SdsChannelID,
       ],
-      ReliabilityError,
+      SdsErrorCode,
     ]
 ] {.async: (raises: []).} =
   ## Decodes and optionally authorizes before processing reliability metadata.
   try:
     let channelId = extractChannelId(message).valueOr:
-      return err(ReliabilityError.reDeserializationError)
+      return err(SdsErrorCode.notSds)
 
     let msg = deserializeMessage(message).valueOr:
-      return err(ReliabilityError.reDeserializationError)
+      return err(SdsErrorCode.notSds)
 
     if not rm.authorizer.authorize.isNil():
       let accepted = rm.authorizer.authorize(msg, authorizationContext).valueOr:
         error "Incoming SDS message authorization failed",
           channelId = channelId, messageId = msg.messageId, reason = error
-        return err(ReliabilityError.reAuthorizationError)
+        return err(SdsErrorCode.authorizationFailed)
       if not accepted:
         debug "Incoming SDS message rejected",
           channelId = channelId, messageId = msg.messageId
-        return err(ReliabilityError.reMessageRejected)
+        return err(SdsErrorCode.messageRejected)
 
     let isSync = msg.content.len == 0
     if isSync and rm.participantId.len > 0 and msg.senderId == rm.participantId:
@@ -537,15 +537,15 @@ proc unwrapReceivedMessage*(
     return ok((payload, missingDeps, channelId))
   except CatchableError:
     error "Failed to unwrap message", msg = getCurrentExceptionMsg()
-    return err(ReliabilityError.reDeserializationError)
+    return err(SdsErrorCode.deserializationError)
 
 proc markDependenciesMet*(
     rm: ReliabilityManager, messageIds: seq[SdsMessageID], channelId: SdsChannelID
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Marks the specified message dependencies as met.
   try:
     if channelId notin rm.channels:
-      return err(ReliabilityError.reInvalidArgument)
+      return err(SdsErrorCode.invalidArgument)
 
     let channel = rm.channels[channelId]
 
@@ -577,7 +577,7 @@ proc markDependenciesMet*(
   except CatchableError:
     error "Failed to mark dependencies as met",
       channelId = channelId, msg = getCurrentExceptionMsg()
-    return err(ReliabilityError.reInternalError)
+    return err(SdsErrorCode.internalError)
 
 proc setCallbacks*(
     rm: ReliabilityManager,
@@ -607,7 +607,7 @@ proc setCallbacks*(
 
 proc setAuthorizer*(
     rm: ReliabilityManager, authorizer: Authorizer
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Sets the manager-wide authorization policy for incoming messages.
   try:
     await rm.lock.acquire()
@@ -618,11 +618,11 @@ proc setAuthorizer*(
     return ok()
   except CatchableError:
     error "Failed to set authorizer", msg = getCurrentExceptionMsg()
-    return err(ReliabilityError.reInternalError)
+    return err(SdsErrorCode.internalError)
 
 proc checkUnacknowledgedMessages(
     rm: ReliabilityManager, channelId: SdsChannelID
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Persistence model (PLAN_SNAPSHOT_PERSISTENCE.md phase 2.2): per-entry
   ## saveOutgoing / removeOutgoing calls are replaced by a single
   ## `trySaveMeta` at the end of the pass, *only* if the buffer actually
@@ -670,11 +670,11 @@ proc checkUnacknowledgedMessages(
   except CatchableError:
     error "Failed to check unacknowledged messages",
       channelId = channelId, msg = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc runBufferSweep*(
     rm: ReliabilityManager
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Runs one pass of the outgoing-message and bloom-filter maintenance sweep.
   try:
     for channelId, channel in rm.channels:
@@ -686,7 +686,7 @@ proc runBufferSweep*(
     ok()
   except CatchableError:
     error "Error in buffer sweep", msg = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc periodicBufferSweep(rm: ReliabilityManager) {.async: (raises: [CancelledError]).} =
   while true:
@@ -695,7 +695,7 @@ proc periodicBufferSweep(rm: ReliabilityManager) {.async: (raises: [CancelledErr
 
 proc runRepairSweep*(
     rm: ReliabilityManager
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## SDS-R: Runs a single pass of the repair sweep.
   ## - Incoming: fires onRepairReady for expired T_resp entries and removes them
   ## - Outgoing: drops entries past T_max window
@@ -753,7 +753,7 @@ proc runRepairSweep*(
       rm.lock.release()
   except CatchableError:
     error "Error in repair sweep", msg = getCurrentExceptionMsg()
-    err(ReliabilityError.reInternalError)
+    err(SdsErrorCode.internalError)
 
 proc periodicRepairSweep(rm: ReliabilityManager) {.async: (raises: [CancelledError]).} =
   ## SDS-R: Periodically checks repair buffers for expired entries.
@@ -775,7 +775,7 @@ proc startPeriodicTasks*(rm: ReliabilityManager) =
 
 proc resetReliabilityManager*(
     rm: ReliabilityManager
-): Future[Result[void, ReliabilityError]] {.async: (raises: []).} =
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
   ## Resets the ReliabilityManager to its initial state.
   try:
     await rm.lock.acquire()
@@ -799,9 +799,9 @@ proc resetReliabilityManager*(
         return ok()
       except CatchableError:
         error "Failed to reset ReliabilityManager", msg = getCurrentExceptionMsg()
-        return err(ReliabilityError.reInternalError)
+        return err(SdsErrorCode.internalError)
     finally:
       rm.lock.release()
   except CatchableError:
     error "Failed to reset ReliabilityManager (lock)", msg = getCurrentExceptionMsg()
-    return err(ReliabilityError.reInternalError)
+    return err(SdsErrorCode.internalError)

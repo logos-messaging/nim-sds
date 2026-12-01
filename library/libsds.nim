@@ -378,7 +378,7 @@ proc sdsWrapOutgoingMessage*(
   let wrapped = (
     await wrapOutgoingMessage(rm, req.message, req.messageId, req.channelId)
   ).valueOr:
-    if error == ReliabilityError.reChannelLoadCorrupt:
+    if error == SdsErrorCode.channelLoadCorrupt:
       return err(channelLoadCorruptResponse(req.channelId))
     error "WRAP_MESSAGE failed", error = error
     return err(reliabilityErrorResponse(error, "error processing wrap request"))
@@ -388,7 +388,7 @@ proc sdsEnsureChannel*(
     rm: ReliabilityManager, req: SdsChannelRequest
 ): Future[Result[string, string]] {.ffi.} =
   (await rm.ensureChannel(req.channelId)).isOkOr:
-    if error == ReliabilityError.reChannelLoadCorrupt:
+    if error == SdsErrorCode.channelLoadCorrupt:
       return err(channelLoadCorruptResponse(req.channelId))
     return err(reliabilityErrorResponse(error, "error ensuring SDS channel"))
   return ok("")
@@ -412,7 +412,7 @@ proc sdsUnwrapReceivedMessage*(
   let (unwrapped, missingDeps, channelId) = (
     await unwrapReceivedMessage(rm, req.message, req.authorizationContext)
   ).valueOr:
-    if error == ReliabilityError.reChannelLoadCorrupt:
+    if error == SdsErrorCode.channelLoadCorrupt:
       # Bootstrap only runs after wire decoding and the configured authorizer.
       let channelId = wire.extractChannelId(req.message).valueOr:
         return err(
@@ -421,7 +421,7 @@ proc sdsUnwrapReceivedMessage*(
           )
         )
       return err(channelLoadCorruptResponse(channelId))
-    return err(unwrapErrorResponse(error))
+    return err(reliabilityErrorResponse(error, "error processing unwrap request"))
 
   return ok(unwrapResponse(unwrapped, missingDeps, channelId))
 

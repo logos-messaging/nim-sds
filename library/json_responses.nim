@@ -1,52 +1,16 @@
-import std/[base64, json, jsonutils, options]
+import std/[base64, enumutils, json, jsonutils, options]
 import sds
 
-type SdsErrorCode* {.pure.} = enum
-  ## Hosts match on the code; the message text may change.
-  notSds = "not_sds"
-  messageRejected = "message_rejected"
-  authorizationFailed = "authorization_failed"
-  channelLoadCorrupt = "channel_load_corrupt"
-  invalidArgument = "invalid_argument"
-  outOfMemory = "out_of_memory"
-  internalError = "internal_error"
-  serializationError = "serialization_error"
-  deserializationError = "deserialization_error"
-  messageTooLarge = "message_too_large"
-  persistenceError = "persistence_error"
-
-func errorCode*(error: ReliabilityError): SdsErrorCode =
-  return
-    case error
-    of ReliabilityError.reInvalidArgument: SdsErrorCode.invalidArgument
-    of ReliabilityError.reOutOfMemory: SdsErrorCode.outOfMemory
-    of ReliabilityError.reInternalError: SdsErrorCode.internalError
-    of ReliabilityError.reSerializationError: SdsErrorCode.serializationError
-    of ReliabilityError.reDeserializationError: SdsErrorCode.deserializationError
-    of ReliabilityError.reMessageTooLarge: SdsErrorCode.messageTooLarge
-    of ReliabilityError.rePersistenceError: SdsErrorCode.persistenceError
-    of ReliabilityError.reMessageRejected: SdsErrorCode.messageRejected
-    of ReliabilityError.reAuthorizationError: SdsErrorCode.authorizationFailed
-    of ReliabilityError.reChannelLoadCorrupt: SdsErrorCode.channelLoadCorrupt
-
-proc errorNode*(code: SdsErrorCode, message: string): JsonNode =
+proc errorNode*(error: SdsErrorCode, message: string): JsonNode =
   ## Returns a JsonNode so that callers can add fields before serializing.
-  return %*{"code": $code, "message": message}
+  return %*{"code": $error, "message": message}
 
-proc errorResponse*(code: SdsErrorCode, message: string): string =
-  return $errorNode(code, message)
+proc errorResponse*(error: SdsErrorCode, message: string): string =
+  return $errorNode(error, message)
 
-proc reliabilityErrorResponse*(error: ReliabilityError, context: string): string =
-  # Bindings still match the error's name in the message.
-  return errorResponse(errorCode(error), context & ": " & $error)
-
-proc unwrapErrorResponse*(error: ReliabilityError): string =
-  const context = "error processing unwrap request"
-  # unwrapReceivedMessage also returns this for any exception, which is then
-  # reported as not_sds too.
-  if error == ReliabilityError.reDeserializationError:
-    return errorResponse(SdsErrorCode.notSds, context & ": " & $error)
-  return reliabilityErrorResponse(error, context)
+proc reliabilityErrorResponse*(error: SdsErrorCode, context: string): string =
+  # $error is the code; the message names the enum value instead.
+  return errorResponse(error, context & ": " & symbolName(error))
 
 proc channelLoadCorruptResponse*(channelId: SdsChannelID): string =
   var node = errorNode(

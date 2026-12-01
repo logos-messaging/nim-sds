@@ -15,7 +15,7 @@
 import std/[sets, times]
 import ./types/[
   channel_meta, history_update, sds_message, sds_message_id, history_entry,
-  unacknowledged_message, incoming_message, repair_entry, reliability_error,
+  unacknowledged_message, incoming_message, repair_entry, sds_error_code,
 ]
 import ./protobufutil
 import ./protobuf as wire
@@ -248,14 +248,14 @@ proc decode*(T: type ChannelMeta, buf: seq[byte]): ProtobufResult[T] =
     meta.incomingRepairBuffer.add(?decodeInRepairKV(b))
   ok(meta)
 
-proc serialize*(meta: ChannelMeta): Result[seq[byte], ReliabilityError] =
+proc serialize*(meta: ChannelMeta): Result[seq[byte], SdsErrorCode] =
   ok(encode(meta).buffer)
 
 proc deserializeChannelMeta*(
     data: seq[byte]
-): Result[ChannelMeta, ReliabilityError] =
+): Result[ChannelMeta, SdsErrorCode] =
   let m = ChannelMeta.decode(data).valueOr:
-    return err(ReliabilityError.reDeserializationError)
+    return err(SdsErrorCode.deserializationError)
   ok(m)
 
 # ---------------------------------------------------------------------------

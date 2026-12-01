@@ -19,7 +19,7 @@ import std/tables
 import endians
 import protobuf_serialization
 import protobuf_serialization/pkg/results
-import ./types/[sds_message_id, history_entry, sds_message, reliability_error]
+import ./types/[sds_message_id, history_entry, sds_message, sds_error_code]
 import ./bloom
 
 # ---------------------------------------------------------------------------
@@ -143,58 +143,58 @@ func fromPB*(pb: SdsMessagePB): SdsMessage =
 # Message (de)serialisation
 # ---------------------------------------------------------------------------
 
-proc serializeMessage*(msg: SdsMessage): Result[seq[byte], ReliabilityError] =
+proc serializeMessage*(msg: SdsMessage): Result[seq[byte], SdsErrorCode] =
   try:
     return ok(Protobuf.encode(msg.toPB))
   except CatchableError:
-    return err(ReliabilityError.reSerializationError)
+    return err(SdsErrorCode.serializationError)
 
-proc deserializeMessage*(data: seq[byte]): Result[SdsMessage, ReliabilityError] =
+proc deserializeMessage*(data: seq[byte]): Result[SdsMessage, SdsErrorCode] =
   ## proto3 has no required fields, so the mandatory identifiers are validated
   ## by hand after decoding. `content`/`bloomFilter`/`lamportTimestamp` may
   ## legitimately be empty/zero (e.g. periodic sync messages).
   try:
     let msg = Protobuf.decode(data, SdsMessagePB).fromPB
     if msg.messageId.len == 0 or msg.channelId.len == 0:
-      return err(ReliabilityError.reDeserializationError)
+      return err(SdsErrorCode.deserializationError)
     for e in msg.causalHistory:
       if e.messageId.len == 0:
-        return err(ReliabilityError.reDeserializationError)
+        return err(SdsErrorCode.deserializationError)
     for e in msg.repairRequest:
       if e.messageId.len == 0:
-        return err(ReliabilityError.reDeserializationError)
+        return err(SdsErrorCode.deserializationError)
     return ok(msg)
   except CatchableError:
-    return err(ReliabilityError.reDeserializationError)
+    return err(SdsErrorCode.deserializationError)
 
-proc extractChannelId*(data: seq[byte]): Result[SdsChannelID, ReliabilityError] =
+proc extractChannelId*(data: seq[byte]): Result[SdsChannelID, SdsErrorCode] =
   ## Channel ID without retaining the rest of the decoded message.
   try:
     return ok(Protobuf.decode(data, SdsMessagePB).channelId.valueOr(@[]).toStr)
   except CatchableError:
-    return err(ReliabilityError.reDeserializationError)
+    return err(SdsErrorCode.deserializationError)
 
 # Single `HistoryEntry` (de)serialisation, used by the snapshot codec for the
 # repair-buffer entries it embeds. Kept here so all `Protobuf.decode` calls live
 # in this module.
 
-proc serializeHistoryEntry*(e: HistoryEntry): Result[seq[byte], ReliabilityError] =
+proc serializeHistoryEntry*(e: HistoryEntry): Result[seq[byte], SdsErrorCode] =
   try:
     return ok(Protobuf.encode(e.toPB))
   except CatchableError:
-    return err(ReliabilityError.reSerializationError)
+    return err(SdsErrorCode.serializationError)
 
-proc deserializeHistoryEntry*(data: seq[byte]): Result[HistoryEntry, ReliabilityError] =
+proc deserializeHistoryEntry*(data: seq[byte]): Result[HistoryEntry, SdsErrorCode] =
   try:
     return ok(Protobuf.decode(data, HistoryEntryPB).fromPB)
   except CatchableError:
-    return err(ReliabilityError.reDeserializationError)
+    return err(SdsErrorCode.deserializationError)
 
 # ---------------------------------------------------------------------------
 # Bloom filter (de)serialisation
 # ---------------------------------------------------------------------------
 
-proc serializeBloomFilter*(filter: BloomFilter): Result[seq[byte], ReliabilityError] =
+proc serializeBloomFilter*(filter: BloomFilter): Result[seq[byte], SdsErrorCode] =
   try:
     var bytes = newSeq[byte](filter.intArray.len * sizeof(int))
     for i, val in filter.intArray:
@@ -211,11 +211,11 @@ proc serializeBloomFilter*(filter: BloomFilter): Result[seq[byte], ReliabilityEr
     )
     return ok(Protobuf.encode(pb))
   except CatchableError:
-    return err(ReliabilityError.reSerializationError)
+    return err(SdsErrorCode.serializationError)
 
-proc deserializeBloomFilter*(data: seq[byte]): Result[BloomFilter, ReliabilityError] =
+proc deserializeBloomFilter*(data: seq[byte]): Result[BloomFilter, SdsErrorCode] =
   if data.len == 0:
-    return err(ReliabilityError.reDeserializationError)
+    return err(SdsErrorCode.deserializationError)
   try:
     let pb = Protobuf.decode(data, BloomFilterPB)
     let rawData = pb.data.valueOr(@[])
@@ -235,6 +235,6 @@ proc deserializeBloomFilter*(data: seq[byte]): Result[BloomFilter, ReliabilityEr
       )
     )
   except CatchableError:
-    return err(ReliabilityError.reDeserializationError)
+    return err(SdsErrorCode.deserializationError)
 
 {.pop.}
