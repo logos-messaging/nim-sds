@@ -18,8 +18,8 @@ retries; these counters currently measure elapsed intervals, not transmissions.
 ## Persisted channel errors
 
 When the FFI persistence bridge cannot decode stored channel metadata or history,
-it returns a JSON error with code `channel_load_corrupt` and the original channel
-ID in `channelIdBase64`. The channel remains uncached. A client that owns the data
+it returns a JSON error with code `channel_load_corrupt`, a `message`, and the
+original channel ID in `channelIdBase64`. The channel remains uncached. A client that owns the data
 can clear the affected channel's state and call `sds_ensure_channel` to reload it.
 Backend failures, malformed callback responses, and unsupported metadata
 versions return ordinary persistence errors.
@@ -77,8 +77,8 @@ if configured.isErr:
 let received = await manager.unwrapReceivedMessage(payload)
 ```
 
-`ok(true)` accepts the message; `ok(false)` returns `reMessageRejected`; an
-`err` is logged and returns `reAuthorizationError`. Both failures leave SDS
+`ok(true)` accepts the message; `ok(false)` returns `messageRejected`; an
+`err` is logged and returns `authorizationFailed`. Both failures leave SDS
 state untouched. An unset authorizer retains the existing behavior.
 Authorization runs for duplicates and empty-content sync messages too,
 including self syncs. Authorizers must not mutate the decoded message or
@@ -101,6 +101,12 @@ successful call that clears or replaces a callback, earlier uses have
 completed; a successful `sds_destroy` also ends its lifetime. If either call
 fails, retain the affected callback state.
 See `library/libsds.h` for the C API contract.
+
+## Error responses
+
+When a libsds request fails, the callback receives `RET_ERR` and a JSON object
+with a stable `code` and a `message`. Match on `code`; the message text may
+change. `library/libsds.h` lists the codes.
 
 ## Prerequisites
 

@@ -280,7 +280,11 @@ proc sdsCreate*(
   let persistence = if config.persistenceEnabled: ffiPersistence() else: noOpPersistence()
   var reliabilityConfig = defaultConfig()
   if config.syncMessageIntervalMs < 0:
-    return err("syncMessageIntervalMs must not be negative")
+    return err(
+      errorResponse(
+        SdsErrorCode.invalidArgument, "syncMessageIntervalMs must not be negative"
+      )
+    )
   if config.syncMessageIntervalMs > 0:
     reliabilityConfig.syncMessageInterval =
       initDuration(milliseconds = config.syncMessageIntervalMs)
@@ -291,7 +295,7 @@ proc sdsCreate*(
     persistence = persistence,
   ).valueOr:
     error "Failed creating reliability manager", error = error
-    return err("Failed creating reliability manager: " & $error)
+    return err(reliabilityErrorResponse(error, "Failed creating reliability manager"))
 
   let messageReadyCb = proc(
       messageId: SdsMessageID, channelId: SdsChannelID
@@ -368,36 +372,32 @@ proc sdsCreate*(
 ################################################################################
 ### Async methods — each runs its body on the worker thread.
 
-proc channelLoadCorruptResponse(channelId: SdsChannelID): string =
-  # Channel identifiers are wire bytes and need not be valid UTF-8.
-  $(%*{"code": "channel_load_corrupt", "channelIdBase64": encode($channelId)})
-
 proc sdsWrapOutgoingMessage*(
     rm: ReliabilityManager, req: SdsWrapRequest
 ): Future[Result[SdsWrapResponse, string]] {.ffi.} =
   let wrapped = (
     await wrapOutgoingMessage(rm, req.message, req.messageId, req.channelId)
   ).valueOr:
-    if error == ReliabilityError.reChannelLoadCorrupt:
+    if error == SdsErrorCode.channelLoadCorrupt:
       return err(channelLoadCorruptResponse(req.channelId))
     error "WRAP_MESSAGE failed", error = error
-    return err("error processing wrap request: " & $error)
+    return err(reliabilityErrorResponse(error, "error processing wrap request"))
   return ok(SdsWrapResponse(message: wrapped))
 
 proc sdsEnsureChannel*(
     rm: ReliabilityManager, req: SdsChannelRequest
 ): Future[Result[string, string]] {.ffi.} =
   (await rm.ensureChannel(req.channelId)).isOkOr:
-    if error == ReliabilityError.reChannelLoadCorrupt:
+    if error == SdsErrorCode.channelLoadCorrupt:
       return err(channelLoadCorruptResponse(req.channelId))
-    return err("error ensuring SDS channel: " & $error)
+    return err(reliabilityErrorResponse(error, "error ensuring SDS channel"))
   return ok("")
 
 proc sdsRemoveChannel*(
     rm: ReliabilityManager, req: SdsChannelRequest
 ): Future[Result[string, string]] {.ffi.} =
   (await rm.removeChannel(req.channelId)).isOkOr:
-    return err("error removing SDS channel: " & $error)
+    return err(reliabilityErrorResponse(error, "error removing SDS channel"))
   return ok("")
 
 proc sdsTick*(rm: ReliabilityManager): Future[Result[string, string]] {.ffi.} =
@@ -412,12 +412,16 @@ proc sdsUnwrapReceivedMessage*(
   let (unwrapped, missingDeps, channelId) = (
     await unwrapReceivedMessage(rm, req.message, req.authorizationContext)
   ).valueOr:
-    if error == ReliabilityError.reChannelLoadCorrupt:
+    if error == SdsErrorCode.channelLoadCorrupt:
       # Bootstrap only runs after wire decoding and the configured authorizer.
       let channelId = wire.extractChannelId(req.message).valueOr:
-        return err("could not identify corrupt SDS channel")
+        return err(
+          errorResponse(
+            SdsErrorCode.internalError, "could not identify corrupt SDS channel"
+          )
+        )
       return err(channelLoadCorruptResponse(channelId))
-    return err("error processing unwrap request: " & $error)
+    return err(reliabilityErrorResponse(error, "error processing unwrap request"))
 
   return ok(unwrapResponse(unwrapped, missingDeps, channelId))
 
@@ -426,13 +430,14 @@ proc sdsMarkDependenciesMet*(
 ): Future[Result[string, string]] {.ffi.} =
   (await markDependenciesMet(rm, req.messageIds, req.channelId)).isOkOr:
     error "MARK_DEPENDENCIES_MET failed", error = error
-    return err("error processing mark-dependencies request: " & $error)
+    return
+      err(reliabilityErrorResponse(error, "error processing mark-dependencies request"))
   return ok("")
 
 proc sdsReset*(rm: ReliabilityManager): Future[Result[string, string]] {.ffi.} =
   (await resetReliabilityManager(rm)).isOkOr:
     error "RESET failed", error = error
-    return err("error processing reset request: " & $error)
+    return err(reliabilityErrorResponse(error, "error processing reset request"))
   return ok("")
 
 proc sdsStartPeriodicTasks*(

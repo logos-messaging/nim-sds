@@ -137,7 +137,7 @@ nix develop --command nimble test
 - **Types**: PascalCase (`ReliabilityManager`, `SdsMessage`)
 - **Variables/procs**: camelCase
 - **Public exports**: trailing `*`
-- **Errors**: `Result[T, ReliabilityError]` — use `.valueOr`, `.isOk()`, `.isErr()`
+- **Errors**: `Result[T, SdsErrorCode]` — use `.valueOr`, `.isOk()`, `.isErr()`
 - **Locks**: `withLock` macro (RAII); all exported procs are `{.gcsafe.}`
 - **Constants**: `Default` prefix (e.g., `DefaultBloomFilterCapacity`)
 - **Backward compat**: `sds/protobuf.nim` supports old and new causal history formats — do not remove the legacy decode path

@@ -388,7 +388,7 @@ suite "Persistence: write → restart → read-back":
     await rm2.cleanup()
 
 suite "Persistence: failure policy":
-  asyncTest "loadChannel failure surfaces as rePersistenceError on bootstrap":
+  asyncTest "loadChannel failure surfaces as persistenceError on bootstrap":
     # Bootstrap durability is the semantic intent of getOrCreateChannel —
     # the caller asked us to materialise a channel and we can't do that
     # without knowing prior state. So this op DOES propagate err on load
@@ -401,7 +401,7 @@ suite "Persistence: failure policy":
       .get()
     let res = await rm.ensureChannel(testChannel)
     check res.isErr()
-    check res.error == ReliabilityError.rePersistenceError
+    check res.error == SdsErrorCode.persistenceError
 
   asyncTest "corrupt channel stays uncached until the caller clears persisted state":
     let store = newInMemoryStore()
@@ -419,7 +419,7 @@ suite "Persistence: failure policy":
     let rm = newReliabilityManager(participantId = "alice", persistence = persistence).get()
     let loaded = await rm.ensureChannel(testChannel)
     check:
-      loaded.isErr() and loaded.error == ReliabilityError.reChannelLoadCorrupt
+      loaded.isErr() and loaded.error == SdsErrorCode.channelLoadCorrupt
       testChannel notin rm.channels
       testChannel in store.lamports
       store.dropChannelCalls.getOrDefault(testChannel) == 0
@@ -588,7 +588,7 @@ suite "Persistence: failure policy":
     check rm.channels[testChannel].pendingHistoryAppends.len == 0
     check "m1" in store.log[testChannel]
 
-  asyncTest "dropChannel failure during removeChannel surfaces as rePersistenceError":
+  asyncTest "dropChannel failure during removeChannel surfaces as persistenceError":
     # Durability is the semantic intent of removeChannel — the caller
     # asked us to confirm a disk wipe. We cannot silently lie. So this op
     # DOES propagate err on failure (PLAN §8).
@@ -601,4 +601,4 @@ suite "Persistence: failure policy":
     store.failingOps.incl("dropChannel")
     let res = await rm.removeChannel(testChannel)
     check res.isErr()
-    check res.error == ReliabilityError.rePersistenceError
+    check res.error == SdsErrorCode.persistenceError

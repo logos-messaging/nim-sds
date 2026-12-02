@@ -20,7 +20,7 @@ proc seedBloom(
   for i in 0 ..< n:
     ch.bloomFilter.add(prefix & $i)
 
-proc dueSync(rm: ReliabilityManager, channelId: SdsChannelID): Future[Result[seq[byte], ReliabilityError]] {.async.} =
+proc dueSync(rm: ReliabilityManager, channelId: SdsChannelID): Future[Result[seq[byte], SdsErrorCode]] {.async.} =
   let channel = rm.channels[channelId]
   channel.lastSyncActivity = getTime() - rm.config.syncMessageInterval - initDuration(seconds = 1)
   channel.lastSyncSent = channel.lastSyncActivity
@@ -31,7 +31,7 @@ proc dueSync(rm: ReliabilityManager, channelId: SdsChannelID): Future[Result[seq
       if event.error.isSome():
         return err(event.error.get())
       return ok(event.payload)
-  return err(ReliabilityError.reInternalError)
+  return err(SdsErrorCode.internalError)
 
 # Core functionality tests
 suite "Core Operations":
@@ -59,9 +59,9 @@ suite "Core Operations":
     let wrapped = await rm.wrapOutgoingMessage(@[byte(1)], "invalid", "")
     check:
       ensured.isErr()
-      ensured.error == ReliabilityError.reInvalidArgument
+      ensured.error == SdsErrorCode.invalidArgument
       wrapped.isErr()
-      wrapped.error == ReliabilityError.reInvalidArgument
+      wrapped.error == SdsErrorCode.invalidArgument
       "" notin rm.channels
       (await rm.tick()).events.len == 0
 
@@ -69,15 +69,15 @@ suite "Core Operations":
     let data = @[byte(0), 1, 255]
     let response = parseJson(tickResponse(TickResult(events: @[
       TickEvent(channelId: testChannel, payload: data),
-      TickEvent(channelId: "failed", error: some(ReliabilityError.reInvalidArgument)),
-    ], error: some(ReliabilityError.reInternalError))))
+      TickEvent(channelId: "failed", error: some(SdsErrorCode.invalidArgument)),
+    ], error: some(SdsErrorCode.internalError))))
     let events = response["events"]
     check:
       events[0]["channelId"].getStr() == testChannel
       events[0]["payload"].getStr() == encode(data)
       events[1].hasKey("error")
       not events[1].hasKey("payload")
-      response["error"].getStr() == $ReliabilityError.reInternalError
+      response["error"].getStr() == $SdsErrorCode.internalError
 
     let content = parseJson(unwrapResponse(some(data), @[], testChannel))
     let metadata = parseJson(unwrapResponse(none(seq[byte]), @[], testChannel))
@@ -113,7 +113,7 @@ suite "Core Operations":
     check events.len == 2
     for event in events:
       check:
-        event.error == some(ReliabilityError.reInvalidArgument)
+        event.error == some(SdsErrorCode.invalidArgument)
         event.payload.len == 0
 
   asyncTest "concurrent ticks generate only one payload per due channel":
@@ -1272,7 +1272,7 @@ suite "Incoming Message Authorization":
     )
     check:
       received.isErr()
-      received.error == ReliabilityError.reMessageRejected
+      received.error == SdsErrorCode.messageRejected
       calls == 1
       loads == 0
       manager.channels.len == 0
@@ -1342,7 +1342,7 @@ suite "Incoming Message Authorization":
       let received = await manager.unwrapReceivedMessage(serializeMessage(message).get())
       check:
         received.isErr()
-        received.error == ReliabilityError.reMessageRejected
+        received.error == SdsErrorCode.messageRejected
         $channel[] == before
         serializeBloomFilter(channel.bloomFilter.filter).get() == forgedBloom
         persistenceCalls == callsBefore
@@ -1371,7 +1371,7 @@ suite "Incoming Message Authorization":
     let received = await manager.unwrapReceivedMessage(serializeMessage(message).get())
     check:
       received.isErr()
-      received.error == ReliabilityError.reAuthorizationError
+      received.error == SdsErrorCode.authorizationFailed
       $manager.channels[testChannel][] == before
 
   asyncTest "accepted messages retain acknowledgement and dependency processing":
@@ -1418,7 +1418,7 @@ suite "Incoming Message Authorization":
     let received = await manager.unwrapReceivedMessage(@[byte(255)])
     check:
       received.isErr()
-      received.error == ReliabilityError.reDeserializationError
+      received.error == SdsErrorCode.notSds
       calls == 0
       manager.channels.len == 0
 
@@ -1455,7 +1455,7 @@ suite "Incoming Message Authorization":
     let rejected = await rejectingManager.unwrapReceivedMessage(serialized)
     check:
       rejected.isErr()
-      rejected.error == ReliabilityError.reMessageRejected
+      rejected.error == SdsErrorCode.messageRejected
       rejectingManager.channels.len == 0
 
     check (await acceptingManager.unwrapReceivedMessage(serialized)).isOk()
@@ -1563,14 +1563,14 @@ suite "Special Cases Handling":
     let emptyResult = await rm.wrapOutgoingMessage(emptyMsg, "empty", testChannel)
     check:
       not emptyResult.isOk()
-      emptyResult.error == reInvalidArgument
+      emptyResult.error == SdsErrorCode.invalidArgument
 
     # Oversized message
     let largeMsg = newSeq[byte](MaxMessageSize + 1)
     let largeResult = await rm.wrapOutgoingMessage(largeMsg, "large", testChannel)
     check:
       not largeResult.isOk()
-      largeResult.error == reMessageTooLarge
+      largeResult.error == SdsErrorCode.messageTooLarge
 
 suite "cleanup":
   asyncTest "cleanup works correctly":
