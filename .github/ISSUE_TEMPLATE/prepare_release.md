@@ -1,7 +1,7 @@
 ---
 name: Prepare Release
 about: Create a release candidate, validate it with sds-go-bindings, publish the release and bump the consumers
-title: 'Prepare release 0.0.0'
+title: 'Prepare release 0.X.0'
 labels: ''
 assignees: ''
 
