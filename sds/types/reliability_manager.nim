@@ -35,6 +35,10 @@ type ReliabilityManager* = ref object
   onChannelRetrievalHint*: ChannelRetrievalHintProvider
   onRepairReady*: RepairReadyCallback
   authorizer*: Authorizer
+  incomingBufferBytes*: int
+  incomingBufferCount*: int
+  incomingBufferSeq*: uint64
+  outgoingRepairBufferBytes*: int
 
 proc new*(
     T: type ReliabilityManager,

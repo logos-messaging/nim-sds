@@ -22,6 +22,34 @@ proc newV2Manager(
     .get()
 
 suite "Persistence: write → restart → read-back":
+  asyncTest "restored incoming buffer is charged to the budget":
+    let store = newInMemoryStore()
+    let first = newV2Manager(store)
+    for i in 0 ..< 2:
+      let wire = serializeMessage(
+        SdsMessage.init(
+          messageId = "m" & $i,
+          lamportTimestamp = 1,
+          causalHistory = @[HistoryEntry(messageId: "missing" & $i, senderId: "bob")],
+          channelId = testChannel,
+          content = @[byte(i)],
+          bloomFilter = @[],
+        )
+      ).get()
+      check (await first.unwrapReceivedMessage(wire)).isOk()
+    let bytes = first.incomingBufferBytes
+    let repairBytes = first.outgoingRepairBufferBytes
+    check bytes > 0
+    await first.cleanup()
+    check first.incomingBufferBytes == 0
+
+    let second = newV2Manager(store)
+    check (await second.ensureChannel(testChannel)).isOk()
+    check:
+      second.incomingBufferCount == 2
+      second.incomingBufferBytes == bytes
+      second.outgoingRepairBufferBytes == repairBytes
+
   asyncTest "tick monitors a restored channel after it is ensured":
     let store = newInMemoryStore()
     let first = newV2Manager(store)

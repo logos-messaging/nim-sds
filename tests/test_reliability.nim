@@ -1,4 +1,4 @@
-import results, std/[base64, json, times, options, tables, sets]
+import results, std/[base64, json, times, options, tables, sets, strutils]
 import sds
 import ./async_unittest
 import ../library/json_responses
@@ -1572,13 +1572,37 @@ suite "Special Cases Handling":
       not largeResult.isOk()
       largeResult.error == SdsErrorCode.messageTooLarge
 
+proc pending(
+    id: string, deps: seq[string], channelId = testChannel, sender = "mallory"
+): seq[byte] =
+  var history: seq[HistoryEntry]
+  for d in deps:
+    history.add(HistoryEntry(messageId: d, senderId: sender))
+  serializeMessage(
+    SdsMessage.init(
+      messageId = id,
+      lamportTimestamp = 1,
+      causalHistory = history,
+      channelId = channelId,
+      content = @[byte(1)],
+      bloomFilter = @[],
+    )
+  ).get()
+
+proc repairCost(id: string, sender = "mallory"): int =
+  id.len + sender.len + RepairEntryOverhead
+
 suite "Buffer Limits":
   var rm: ReliabilityManager
+  let msgSize = pending("m0", @["missing0"]).len
 
   asyncSetup:
     let rmResult = newReliabilityManager(
       participantId = "alice",
-      config = ReliabilityConfig.init(maxIncomingBuffer = 3, maxOutgoingRepairBuffer = 4),
+      config = ReliabilityConfig.init(
+        maxIncomingBufferBytes = 3 * msgSize,
+        maxOutgoingRepairBufferBytes = 4 * repairCost("missing0"),
+      ),
     )
     check rmResult.isOk()
     rm = rmResult.get()
@@ -1588,22 +1612,7 @@ suite "Buffer Limits":
     if not rm.isNil:
       await rm.cleanup()
 
-  proc pending(id: string, deps: seq[string]): seq[byte] =
-    var history: seq[HistoryEntry]
-    for d in deps:
-      history.add(HistoryEntry(messageId: d, senderId: "mallory"))
-    serializeMessage(
-      SdsMessage.init(
-        messageId = id,
-        lamportTimestamp = 1,
-        causalHistory = history,
-        channelId = testChannel,
-        content = @[byte(1)],
-        bloomFilter = @[],
-      )
-    ).get()
-
-  asyncTest "incoming buffer drops the oldest message when full":
+  asyncTest "incoming buffer drops the oldest message when the byte budget is full":
     for i in 0 ..< 5:
       check (await rm.unwrapReceivedMessage(pending("m" & $i, @["missing" & $i]))).isOk()
 
@@ -1613,20 +1622,111 @@ suite "Buffer Limits":
       "m0" notin buffer
       "m1" notin buffer
       "m4" in buffer
+      rm.incomingBufferBytes == 3 * msgSize
+      rm.incomingBufferCount == 3
 
     check (await rm.markDependenciesMet(@["missing4"], testChannel)).isOk()
     check:
       rm.channels[testChannel].incomingBuffer.len == 2
       "m4" in rm.channels[testChannel].messageHistory
+      rm.incomingBufferBytes == 2 * msgSize
 
-  asyncTest "outgoing repair buffer stops growing when full":
+  asyncTest "incoming buffer message cap drops the oldest message":
+    let capped = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(maxIncomingBufferMessages = 2),
+    ).get()
+    defer:
+      await capped.cleanup()
+    for i in 0 ..< 4:
+      check (await capped.unwrapReceivedMessage(pending("m" & $i, @["missing" & $i]))).isOk()
+    check:
+      capped.incomingBufferCount == 2
+      "m3" in capped.channels[testChannel].incomingBuffer
+
+  asyncTest "incoming byte budget is shared across channels":
+    check (await rm.unwrapReceivedMessage(pending("a0", @["missing0"], "chanA"))).isOk()
+    check (await rm.unwrapReceivedMessage(pending("a1", @["missing1"], "chanA"))).isOk()
+    check (await rm.unwrapReceivedMessage(pending("b0", @["missing2"], "chanB"))).isOk()
+    check (await rm.unwrapReceivedMessage(pending("b1", @["missing3"], "chanB"))).isOk()
+
+    check:
+      rm.incomingBufferCount == 3
+      rm.incomingBufferBytes ==
+        pending("a1", @["missing1"], "chanA").len +
+        pending("b0", @["missing2"], "chanB").len + pending("b1", @["missing3"], "chanB").len
+      "a0" notin rm.channels["chanA"].incomingBuffer
+      "a1" in rm.channels["chanA"].incomingBuffer
+      rm.channels["chanB"].incomingBuffer.len == 2
+
+  asyncTest "every removal path returns the buffer budget":
+    check (await rm.unwrapReceivedMessage(pending("m0", @["missing0"]))).isOk()
+    check (await rm.markDependenciesMet(@["missing0"], testChannel)).isOk()
+    check:
+      rm.incomingBufferBytes == 0
+      rm.incomingBufferCount == 0
+      rm.outgoingRepairBufferBytes == 0
+
+    check (await rm.unwrapReceivedMessage(pending("m1", @["d1"]))).isOk()
+    check (await rm.unwrapReceivedMessage(pending("d1", @[]))).isOk()
+    check:
+      "m1" in rm.channels[testChannel].messageHistory
+      rm.incomingBufferBytes == 0
+      rm.incomingBufferCount == 0
+      rm.outgoingRepairBufferBytes == 0
+
+    check (await rm.unwrapReceivedMessage(pending("m2", @["missing2"], "other"))).isOk()
+    check (await rm.removeChannel("other")).isOk()
+    check:
+      rm.incomingBufferBytes == 0
+      rm.outgoingRepairBufferBytes == 0
+
+    check (await rm.unwrapReceivedMessage(pending("m3", @["missing3"]))).isOk()
+    check (await rm.resetReliabilityManager()).isOk()
+    check:
+      rm.incomingBufferBytes == 0
+      rm.incomingBufferCount == 0
+      rm.outgoingRepairBufferBytes == 0
+
+  asyncTest "outgoing repair buffer stops growing when the byte budget is full":
+    let repairs = newReliabilityManager(
+      participantId = "alice",
+      config =
+        ReliabilityConfig.init(maxOutgoingRepairBufferBytes = 4 * repairCost("missing0")),
+    ).get()
+    defer:
+      await repairs.cleanup()
     var deps: seq[string]
     for i in 0 ..< 10:
       deps.add("missing" & $i)
-    check (await rm.unwrapReceivedMessage(pending("m0", deps))).isOk()
-    check (await rm.unwrapReceivedMessage(pending("m1", @["other"]))).isOk()
+    check (await repairs.unwrapReceivedMessage(pending("m0", deps))).isOk()
+    check (await repairs.unwrapReceivedMessage(pending("m1", @["other"]))).isOk()
 
-    check rm.channels[testChannel].outgoingRepairBuffer.len == 4
+    check:
+      repairs.channels[testChannel].outgoingRepairBuffer.len == 4
+      repairs.outgoingRepairBufferBytes == 4 * repairCost("missing0")
+
+    check (await repairs.markDependenciesMet(deps, testChannel)).isOk()
+    check repairs.outgoingRepairBufferBytes == 0
+
+  asyncTest "expired repair requests return the repair budget":
+    let fast = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(
+        repairTMin = initDuration(milliseconds = 0),
+        repairTMax = initDuration(milliseconds = 1),
+      ),
+    ).get()
+    defer:
+      await fast.cleanup()
+    check (await fast.unwrapReceivedMessage(pending("m0", @["missing0"]))).isOk()
+    check fast.outgoingRepairBufferBytes == repairCost("missing0")
+
+    await sleepAsync(chronos.milliseconds(10))
+    check (await fast.runRepairSweep()).isOk()
+    check:
+      fast.channels[testChannel].outgoingRepairBuffer.len == 0
+      fast.outgoingRepairBufferBytes == 0
 
   asyncTest "re-buffering a buffered message does not evict":
     for i in 0 ..< 3:
@@ -1639,6 +1739,40 @@ suite "Buffer Limits":
       "m0" in buffer
       "m1" in buffer
       "m2" in buffer
+      rm.incomingBufferBytes == 3 * msgSize
+
+  asyncTest "fields over the length limits are rejected on receive":
+    let longId = 'x'.repeat(MaxMessageIdLength + 1)
+    let longSender = 's'.repeat(MaxSenderIdLength + 1)
+    var longHint =
+      HistoryEntry(messageId: "dep", retrievalHint: newSeq[byte](MaxRetrievalHintLength + 1))
+
+    for wire in [
+      pending(longId, @["dep"]),
+      pending("m0", @[longId]),
+      pending("m1", @["dep"], sender = longSender),
+      serializeMessage(
+        SdsMessage.init(
+          messageId = "m2",
+          lamportTimestamp = 1,
+          causalHistory = @[longHint],
+          channelId = testChannel,
+          content = @[byte(1)],
+          bloomFilter = @[],
+        )
+      ).get(),
+    ]:
+      let res = await rm.unwrapReceivedMessage(wire)
+      check:
+        res.isErr()
+        res.error == SdsErrorCode.messageTooLarge
+
+    check:
+      rm.incomingBufferCount == 0
+      rm.outgoingRepairBufferBytes == 0
+
+    let maxId = 'x'.repeat(MaxMessageIdLength)
+    check (await rm.unwrapReceivedMessage(pending(maxId, @[]))).isOk()
 
   asyncTest "oversized metadata is rejected on receive":
     var deps: seq[string]
