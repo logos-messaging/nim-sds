@@ -22,7 +22,7 @@
 ### Changes
 
 - Persistence: snapshot-based async interface ([#66](https://github.com/logos-messaging/nim-sds/pull/66), [#69](https://github.com/logos-messaging/nim-sds/pull/69), [#72](https://github.com/logos-messaging/nim-sds/pull/72), [#73](https://github.com/logos-messaging/nim-sds/pull/73)); `sds_set_persistence_callback` exposes it to native hosts ([#116](https://github.com/logos-messaging/nim-sds/pull/116)); corrupt persisted channel state returns `channel_load_corrupt` and keeps the stored data, so the host decides how to recover ([#127](https://github.com/logos-messaging/nim-sds/pull/127))
-- Validation: an optional validator, set with `sds_set_validator`, authorizes an incoming message before SDS processes its reliability metadata ([#124](https://github.com/logos-messaging/nim-sds/pull/124))
+- Authorization: an optional authorizer, set with `sds_set_authorizer`, authorizes an incoming message before SDS processes its reliability metadata ([#124](https://github.com/logos-messaging/nim-sds/pull/124))
 - Bloom filter: raise a configured error rate below 1e-6 to 1e-6, with a warning ([#130](https://github.com/logos-messaging/nim-sds/pull/130)); reject a received filter with an invalid bit count, hash count or capacity, which could crash the receiver ([#128](https://github.com/logos-messaging/nim-sds/pull/128))
 - Protobuf: nim-protobuf-serialization replaces the nim-libp2p protobuf codec, which drops libp2p and its dependencies ([#77](https://github.com/logos-messaging/nim-sds/pull/77))
 - FFI: bump nim-ffi to `d98f7714`, which makes the request payload cap opt-in and accepts payloads over 8 MiB ([#109](https://github.com/logos-messaging/nim-sds/pull/109))
