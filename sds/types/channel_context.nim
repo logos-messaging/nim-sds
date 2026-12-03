@@ -26,9 +26,10 @@ type ChannelContext* = ref object
     ## causal-history tail access and FIFO eviction at maxMessageHistory.
   bloomFilter*: RollingBloomFilter
   outgoingBuffer*: seq[UnacknowledgedMessage]
-  incomingBuffer*: OrderedTable[SdsMessageID, IncomingMessage]
+  incomingBuffer*: Table[SdsMessageID, IncomingMessage]
   ## SDS-R buffers
   outgoingRepairBuffer*: Table[SdsMessageID, OutgoingRepairEntry]
+  outgoingRepairBytes*: int ## This channel's share of the repair budget in use.
   incomingRepairBuffer*: Table[SdsMessageID, IncomingRepairEntry]
   ## R2 pending-write queue for history (see PLAN §8 + PR #72 review).
   ## When `updateHistory` fails, the failed (append, evict) batch is parked
@@ -65,7 +66,7 @@ proc new*(T: type ChannelContext, bloomFilter: RollingBloomFilter): T =
     messageHistory: initOrderedTable[SdsMessageID, SdsMessage](),
     bloomFilter: bloomFilter,
     outgoingBuffer: @[],
-    incomingBuffer: initOrderedTable[SdsMessageID, IncomingMessage](),
+    incomingBuffer: initTable[SdsMessageID, IncomingMessage](),
     outgoingRepairBuffer: initTable[SdsMessageID, OutgoingRepairEntry](),
     incomingRepairBuffer: initTable[SdsMessageID, IncomingRepairEntry](),
     pendingHistoryAppends: initOrderedSet[SdsMessageID](),

@@ -36,6 +36,8 @@ proc newReliabilityManager*(
   ## `participantId` is REQUIRED (see `ReliabilityManager.new`).
   ## `persistence` defaults to a no-op backend; supply a real one to durably
   ## store SDS state across restarts.
+  if participantId.len > MaxSenderIdLength:
+    return err(SdsErrorCode.invalidArgument)
   try:
     let rm = ReliabilityManager.new(participantId, config, persistence)
     return ok(rm)
@@ -61,7 +63,10 @@ proc isValid(entry: HistoryEntry): bool =
     entry.retrievalHint.len <= MaxRetrievalHintLength
 
 proc hasValidFieldLengths(msg: SdsMessage): bool =
-  if msg.messageId.len > MaxMessageIdLength or msg.senderId.len > MaxSenderIdLength:
+  if msg.messageId.len > MaxMessageIdLength or msg.senderId.len > MaxSenderIdLength or
+      msg.channelId.len > MaxChannelIdLength or
+      msg.causalHistory.len > MaxHistoryEntries or
+      msg.repairRequest.len > MaxHistoryEntries:
     return false
   for entry in msg.causalHistory:
     if not entry.isValid():
@@ -134,6 +139,8 @@ proc wrapMessage(
   let isSync = message.len == 0
   if message.len > MaxMessageSize:
     return err(SdsErrorCode.messageTooLarge)
+  if messageId.len > MaxMessageIdLength:
+    return err(SdsErrorCode.invalidArgument)
 
   try:
     if not lockHeld:
@@ -200,6 +207,10 @@ proc wrapMessage(
           senderId = rm.participantId,
           repairRequest = repairReqs,
         )
+        let serialized = serializeMessage(msg).valueOr:
+          return err(error)
+        if serialized.len > MaxMessageSize + MaxMessageMetadataSize:
+          return err(SdsErrorCode.messageTooLarge)
 
         if not isSync:
           let unackMsg = UnacknowledgedMessage.init(
@@ -221,8 +232,6 @@ proc wrapMessage(
         await rm.trySaveMeta(channelId, channel)
         await rm.tryUpdateHistory(channelId)
 
-        let serialized = serializeMessage(msg).valueOr:
-          return err(error)
         for key in expiredKeys:
           if isSync:
             channel.repairRequestAttempts[key] = now
@@ -381,7 +390,7 @@ proc processIncomingBuffer(
     err(SdsErrorCode.internalError)
 
 proc queueMissingRepairs(
-    rm: ReliabilityManager, channel: ChannelContext,
+    rm: ReliabilityManager, channelId: SdsChannelID, channel: ChannelContext,
     missingDeps: seq[HistoryEntry], now: Time,
 ) =
   if rm.participantId.len == 0:
@@ -392,7 +401,7 @@ proc queueMissingRepairs(
         rm.participantId, dep.messageId, rm.config.repairTMin, rm.config.repairTMax,
       )
       let entry = OutgoingRepairEntry(outHistEntry: dep, minTimeRepairReq: now + delay)
-      if not rm.addOutgoingRepair(channel, dep.messageId, entry):
+      if not rm.addOutgoingRepair(channelId, channel, dep.messageId, entry):
         warn "Outgoing repair buffer budget exhausted, skipping repair request",
           messageId = dep.messageId
         return
@@ -412,7 +421,8 @@ proc unwrapReceivedMessage*(
     ]
 ] {.async: (raises: []).} =
   ## Decodes and optionally authorizes before processing reliability metadata.
-  if message.len > MaxMessageSize + MaxMessageMetadataSize:
+  if message.len > MaxMessageSize + MaxMessageMetadataSize or
+      message.len > rm.config.maxIncomingBufferBytes:
     return err(SdsErrorCode.messageTooLarge)
   try:
     let channelId = extractChannelId(message).valueOr:
@@ -510,7 +520,7 @@ proc unwrapReceivedMessage*(
 
         # A sync is never buffered, but its missing content dependencies
         # still need to be fetched and may be requested through SDS-R.
-        rm.queueMissingRepairs(channel, missingDeps, now)
+        rm.queueMissingRepairs(channelId, channel, missingDeps, now)
     elif missingDeps.len == 0:
       var depsInBuffer = false
       for msgId, entry in channel.incomingBuffer.pairs():
@@ -556,7 +566,7 @@ proc unwrapReceivedMessage*(
           rm.onMissingDependencies(msg.messageId, missingDeps, channelId)
 
       # SDS-R: add missing deps to outgoing repair buffer
-      rm.queueMissingRepairs(channel, missingDeps, now)
+      rm.queueMissingRepairs(channelId, channel, missingDeps, now)
 
     # Op end: one meta snapshot + one history flush, paired under the
     # lock. The flush is the single point where any cascade-driven

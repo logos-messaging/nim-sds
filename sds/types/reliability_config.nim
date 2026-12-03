@@ -16,9 +16,12 @@ const
   DefaultMaxIncomingBufferBytes* = 32 * 1024 * 1024
   DefaultMaxIncomingBufferMessages* = 10_000
   DefaultMaxOutgoingRepairBufferBytes* = 1024 * 1024
+  DefaultMaxOutgoingRepairBufferBytesPerChannel* = 64 * 1024
   MaxMessageSize* = 1024 * 1024 # 1 MB
   MaxMessageMetadataSize* = 64 * 1024
   MaxMessageIdLength* = 128
+  MaxChannelIdLength* = 256
+  MaxHistoryEntries* = 256
   MaxSenderIdLength* = 256
   MaxRetrievalHintLength* = 1024
   RepairEntryOverhead* = 64
@@ -49,6 +52,8 @@ type ReliabilityConfig* {.requiresInit.} = object
   maxOutgoingRepairBufferBytes*: int
     ## Bytes of missing dependencies queued for SDS-R repair, across all
     ## channels. New ones are skipped past this.
+  maxOutgoingRepairBufferBytesPerChannel*: int
+    ## Share of `maxOutgoingRepairBufferBytes` one channel may use.
 
 proc init*(
     T: type ReliabilityConfig,
@@ -68,6 +73,8 @@ proc init*(
     maxIncomingBufferBytes: int = DefaultMaxIncomingBufferBytes,
     maxIncomingBufferMessages: int = DefaultMaxIncomingBufferMessages,
     maxOutgoingRepairBufferBytes: int = DefaultMaxOutgoingRepairBufferBytes,
+    maxOutgoingRepairBufferBytesPerChannel: int =
+      DefaultMaxOutgoingRepairBufferBytesPerChannel,
 ): T =
   # Bloom is rebuilt by replaying messageHistory on restart and is also the
   # outgoing summary peers see. A bloom smaller than the log causes continuous
@@ -79,11 +86,16 @@ proc init*(
     warn "bloomFilterErrorRate below the minimum is raised to the minimum",
       bloomFilterErrorRate = bloomFilterErrorRate,
       minBloomFilterErrorRate = MinBloomFilterErrorRate
+  if maxCausalHistory > MaxHistoryEntries or maxRepairRequests > MaxHistoryEntries:
+    warn "maxCausalHistory and maxRepairRequests are capped at MaxHistoryEntries, which peers enforce",
+      maxCausalHistory = maxCausalHistory,
+      maxRepairRequests = maxRepairRequests,
+      maxHistoryEntries = MaxHistoryEntries
   return T(
     bloomFilterCapacity: bloomFilterCapacity,
     bloomFilterErrorRate: bloomFilterErrorRate,
     maxMessageHistory: maxMessageHistory,
-    maxCausalHistory: maxCausalHistory,
+    maxCausalHistory: min(maxCausalHistory, MaxHistoryEntries),
     resendInterval: resendInterval,
     maxResendAttempts: maxResendAttempts,
     syncMessageInterval: syncMessageInterval,
@@ -91,9 +103,10 @@ proc init*(
     repairTMin: repairTMin,
     repairTMax: repairTMax,
     numResponseGroups: numResponseGroups,
-    maxRepairRequests: maxRepairRequests,
+    maxRepairRequests: min(maxRepairRequests, MaxHistoryEntries),
     repairSweepInterval: repairSweepInterval,
     maxIncomingBufferBytes: maxIncomingBufferBytes,
-    maxIncomingBufferMessages: maxIncomingBufferMessages,
+    maxIncomingBufferMessages: max(maxIncomingBufferMessages, 1),
     maxOutgoingRepairBufferBytes: maxOutgoingRepairBufferBytes,
+    maxOutgoingRepairBufferBytesPerChannel: maxOutgoingRepairBufferBytesPerChannel,
   )

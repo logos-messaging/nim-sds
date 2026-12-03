@@ -1,4 +1,4 @@
-import std/[times, tables, sequtils, sets, hashes]
+import std/[algorithm, deques, times, tables, sequtils, sets, hashes]
 import chronos, chronicles, results
 import ./[rolling_bloom_filter, protobuf]
 import
@@ -19,6 +19,25 @@ proc repairCost(entry: OutgoingRepairEntry): int =
   let e = entry.outHistEntry
   e.messageId.len + e.retrievalHint.len + e.senderId.len + RepairEntryOverhead
 
+proc isRegistered(
+    rm: ReliabilityManager, channelId: SdsChannelID, channel: ChannelContext
+): bool =
+  rm.channels.getOrDefault(channelId) == channel
+
+proc isLive(rm: ReliabilityManager, r: IncomingRef): bool =
+  let channel = rm.channels.getOrDefault(r.channelId)
+  not channel.isNil() and r.messageId in channel.incomingBuffer and
+    channel.incomingBuffer.getOrDefault(r.messageId).bufferSeq == r.bufferSeq
+
+proc compactIncomingOrder(rm: ReliabilityManager) =
+  if rm.incomingOrder.len <= 2 * rm.incomingBufferCount + 64:
+    return
+  var live = initDeque[IncomingRef]()
+  for r in rm.incomingOrder:
+    if rm.isLive(r):
+      live.addLast(r)
+  rm.incomingOrder = live
+
 proc removeIncoming*(
     rm: ReliabilityManager, channel: ChannelContext, msgId: SdsMessageID
 ) =
@@ -27,49 +46,45 @@ proc removeIncoming*(
     rm.incomingBufferBytes -= channel.incomingBuffer.getOrDefault(msgId).wireSize
     dec rm.incomingBufferCount
     channel.incomingBuffer.del(msgId)
+    rm.compactIncomingOrder()
 
 proc evictOldestIncoming(rm: ReliabilityManager): Opt[SdsChannelID] =
-  var
-    found = false
-    oldestSeq: uint64
-    oldestChannel: SdsChannelID
-    oldestId: SdsMessageID
-  for channelId, channel in rm.channels:
-    for msgId, entry in channel.incomingBuffer:
-      if not found or entry.bufferSeq < oldestSeq:
-        found = true
-        oldestSeq = entry.bufferSeq
-        oldestChannel = channelId
-        oldestId = msgId
-      break
-  if not found:
-    return Opt.none(SdsChannelID)
-  warn "Incoming buffer budget exhausted, dropping oldest buffered message",
-    channelId = oldestChannel, messageId = oldestId
-  rm.removeIncoming(rm.channels.getOrDefault(oldestChannel), oldestId)
-  Opt.some(oldestChannel)
+  while rm.incomingOrder.len > 0:
+    let r = rm.incomingOrder.popFirst()
+    if rm.isLive(r):
+      warn "Incoming buffer budget exhausted, dropping oldest buffered message",
+        channelId = r.channelId, messageId = r.messageId
+      rm.removeIncoming(rm.channels.getOrDefault(r.channelId), r.messageId)
+      return Opt.some(r.channelId)
+  Opt.none(SdsChannelID)
 
 proc addIncoming*(
     rm: ReliabilityManager, channel: ChannelContext, entry: IncomingMessage
 ): Result[seq[SdsChannelID], SdsErrorCode] =
   ## Buffers a message, evicting the oldest buffered messages of any channel
-  ## to stay within budget. Returns the channels evicted from.
+  ## to stay within budget. Returns the channels evicted from. A message that
+  ## is already buffered, or whose channel was removed, is left as is.
+  let
+    channelId = entry.message.channelId
+    msgId = entry.message.messageId
+  if not rm.isRegistered(channelId, channel) or msgId in channel.incomingBuffer:
+    return ok(newSeq[SdsChannelID]())
   if entry.wireSize > rm.config.maxIncomingBufferBytes:
     return err(SdsErrorCode.messageTooLarge)
-  rm.removeIncoming(channel, entry.message.messageId)
   var evictedFrom: seq[SdsChannelID]
   while rm.incomingBufferCount > 0 and (
     rm.incomingBufferCount >= rm.config.maxIncomingBufferMessages or
     rm.incomingBufferBytes + entry.wireSize > rm.config.maxIncomingBufferBytes
   ):
-    let channelId = rm.evictOldestIncoming().valueOr:
+    let evicted = rm.evictOldestIncoming().valueOr:
       break
-    if channelId notin evictedFrom:
-      evictedFrom.add(channelId)
+    if evicted notin evictedFrom:
+      evictedFrom.add(evicted)
   var buffered = entry
   buffered.bufferSeq = rm.incomingBufferSeq
   inc rm.incomingBufferSeq
-  channel.incomingBuffer[buffered.message.messageId] = buffered
+  channel.incomingBuffer[msgId] = buffered
+  rm.incomingOrder.addLast((buffered.bufferSeq, channelId, msgId))
   rm.incomingBufferBytes += buffered.wireSize
   inc rm.incomingBufferCount
   ok(evictedFrom)
@@ -79,23 +94,31 @@ proc removeOutgoingRepair*(
 ) =
   ## Removes a queued repair request and returns its bytes to the budget.
   if msgId in channel.outgoingRepairBuffer:
-    rm.outgoingRepairBufferBytes -=
-      repairCost(channel.outgoingRepairBuffer.getOrDefault(msgId))
+    let cost = repairCost(channel.outgoingRepairBuffer.getOrDefault(msgId))
+    rm.outgoingRepairBufferBytes -= cost
+    channel.outgoingRepairBytes -= cost
     channel.outgoingRepairBuffer.del(msgId)
 
 proc addOutgoingRepair*(
     rm: ReliabilityManager,
+    channelId: SdsChannelID,
     channel: ChannelContext,
     msgId: SdsMessageID,
     entry: OutgoingRepairEntry,
 ): bool =
-  ## Queues a repair request. Returns false if the budget has no room for it.
+  ## Queues a repair request. Returns false if the channel's share or the
+  ## shared budget has no room for it, or the channel was removed.
+  if not rm.isRegistered(channelId, channel):
+    return false
   rm.removeOutgoingRepair(channel, msgId)
   let cost = repairCost(entry)
-  if rm.outgoingRepairBufferBytes + cost > rm.config.maxOutgoingRepairBufferBytes:
+  if rm.outgoingRepairBufferBytes + cost > rm.config.maxOutgoingRepairBufferBytes or
+      channel.outgoingRepairBytes + cost >
+      rm.config.maxOutgoingRepairBufferBytesPerChannel:
     return false
   channel.outgoingRepairBuffer[msgId] = entry
   rm.outgoingRepairBufferBytes += cost
+  channel.outgoingRepairBytes += cost
   true
 
 proc clearBuffers*(rm: ReliabilityManager, channel: ChannelContext) =
@@ -103,11 +126,12 @@ proc clearBuffers*(rm: ReliabilityManager, channel: ChannelContext) =
   for _, entry in channel.incomingBuffer:
     rm.incomingBufferBytes -= entry.wireSize
     dec rm.incomingBufferCount
-  for _, entry in channel.outgoingRepairBuffer:
-    rm.outgoingRepairBufferBytes -= repairCost(entry)
+  rm.outgoingRepairBufferBytes -= channel.outgoingRepairBytes
+  channel.outgoingRepairBytes = 0
   channel.incomingBuffer.clear()
   channel.outgoingRepairBuffer.clear()
   channel.incomingRepairBuffer.clear()
+  rm.compactIncomingOrder()
 
 proc snapshotMeta(channel: ChannelContext): ChannelMeta {.gcsafe, raises: [].} =
   ## Captures the current in-memory state of a `ChannelContext` as a
@@ -124,6 +148,10 @@ proc snapshotMeta(channel: ChannelContext): ChannelMeta {.gcsafe, raises: [].} =
     meta.outgoingBuffer.add(u)
   for _, m in channel.incomingBuffer.pairs:
     meta.incomingBuffer.add(m)
+  meta.incomingBuffer.sort(
+    proc(a, b: IncomingMessage): int =
+      cmp(a.bufferSeq, b.bufferSeq)
+  )
   for id, e in channel.outgoingRepairBuffer.pairs:
     meta.outgoingRepairBuffer.add(OutgoingRepairKV(messageId: id, entry: e))
   for id, e in channel.incomingRepairBuffer.pairs:
@@ -424,6 +452,10 @@ proc getRecentHistoryEntries*(
         elif not rm.onRetrievalHint.isNil():
           {.cast(raises: []).}:
             entry.retrievalHint = rm.onRetrievalHint(msgId)
+        if entry.retrievalHint.len > MaxRetrievalHintLength:
+          warn "Dropping retrieval hint over the length limit",
+            messageId = msgId, length = entry.retrievalHint.len
+          entry.retrievalHint = @[]
         entry.senderId = channel.messageHistory[msgId].senderId
         entries.add(entry)
       ok(entries)
@@ -496,7 +528,7 @@ proc getIncomingBuffer*(
     await rm.lock.acquire()
     try:
       if channelId in rm.channels:
-        return rm.channels[channelId].incomingBuffer.pairs.toSeq.toTable
+        return rm.channels[channelId].incomingBuffer
       else:
         return initTable[SdsMessageID, IncomingMessage]()
     finally:
@@ -518,8 +550,9 @@ proc getOrCreateChannel*(
   ## propagate err on load failure — the caller asked us to materialise a
   ## channel and we cannot do that without knowing the prior state. See
   ## PLAN §8.
-  if channelId.len == 0:
-    error "Cannot create SDS channel with empty ID"
+  if channelId.len == 0 or channelId.len > MaxChannelIdLength:
+    error "Cannot create SDS channel with an empty or over-long ID",
+      length = channelId.len
     return err(SdsErrorCode.invalidArgument)
   try:
     if channelId notin rm.channels:
@@ -540,6 +573,8 @@ proc getOrCreateChannel*(
               return err(SdsErrorCode.channelLoadCorrupt)
             return err(SdsErrorCode.persistenceError)
 
+      if channelId in rm.channels:
+        return ok(rm.channels[channelId])
       channel.lamportTimestamp = data.meta.lamportTimestamp
       # Backend contract: messageHistory MUST be ordered oldest-first.
       # If a backend violates this, FIFO eviction breaks across restarts.
@@ -552,21 +587,27 @@ proc getOrCreateChannel*(
         channel.incomingRepairBuffer[kv.messageId] = kv.entry
       rm.channels[channelId] = channel
 
-      var evictedFrom: seq[SdsChannelID]
+      var
+        evictedFrom: seq[SdsChannelID]
+        dropped = false
       for incoming in data.meta.incomingBuffer:
         var entry = incoming
-        entry.wireSize = serializeMessage(incoming.message).valueOr(@[]).len
+        entry.wireSize = serializeMessage(incoming.message).valueOr(incoming.message.content).len
         let evicted = rm.addIncoming(channel, entry).valueOr:
           warn "Dropping restored buffered message over budget",
             channelId = channelId, messageId = incoming.message.messageId
+          dropped = true
           continue
         for id in evicted:
-          if id != channelId and id notin evictedFrom:
+          if id notin evictedFrom:
             evictedFrom.add(id)
       for kv in data.meta.outgoingRepairBuffer:
-        if not rm.addOutgoingRepair(channel, kv.messageId, kv.entry):
+        if not rm.addOutgoingRepair(channelId, channel, kv.messageId, kv.entry):
           warn "Dropping restored repair request over budget",
             channelId = channelId, messageId = kv.messageId
+          dropped = true
+      if dropped and channelId notin evictedFrom:
+        evictedFrom.add(channelId)
       for id in evictedFrom:
         if id in rm.channels:
           await rm.trySaveMeta(id, rm.channels.getOrDefault(id))

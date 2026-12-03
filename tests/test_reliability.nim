@@ -1709,6 +1709,100 @@ suite "Buffer Limits":
     check (await repairs.markDependenciesMet(deps, testChannel)).isOk()
     check repairs.outgoingRepairBufferBytes == 0
 
+  asyncTest "one channel cannot use more than its share of the repair budget":
+    let shared = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(
+        maxOutgoingRepairBufferBytes = 4 * repairCost("missing0"),
+        maxOutgoingRepairBufferBytesPerChannel = 2 * repairCost("missing0"),
+      ),
+    ).get()
+    defer:
+      await shared.cleanup()
+    var deps: seq[string]
+    for i in 0 ..< 10:
+      deps.add("missing" & $i)
+    check (await shared.unwrapReceivedMessage(pending("m0", deps, "evil"))).isOk()
+    check (await shared.unwrapReceivedMessage(pending("m1", @["missing0"], "good"))).isOk()
+
+    check:
+      shared.channels["evil"].outgoingRepairBuffer.len == 2
+      shared.channels["good"].outgoingRepairBuffer.len == 1
+      shared.outgoingRepairBufferBytes == 3 * repairCost("missing0")
+
+    check (await shared.removeChannel("evil")).isOk()
+    check shared.outgoingRepairBufferBytes == repairCost("missing0")
+
+  asyncTest "a removed channel is not charged to the budget":
+    let channel = rm.channels[testChannel]
+    check (await rm.removeChannel(testChannel)).isOk()
+    let msg = SdsMessage.init(
+      messageId = "late",
+      lamportTimestamp = 1,
+      causalHistory = @[HistoryEntry(messageId: "missing", senderId: "mallory")],
+      channelId = testChannel,
+      content = @[byte(1)],
+      bloomFilter = @[],
+    )
+    let entry = IncomingMessage.init(
+      message = msg, missingDeps = toHashSet(["missing"]), wireSize = 10
+    )
+    check rm.addIncoming(channel, entry).isOk()
+    check not rm.addOutgoingRepair(
+      testChannel,
+      channel,
+      "missing",
+      OutgoingRepairEntry(outHistEntry: msg.causalHistory[0], minTimeRepairReq: getTime()),
+    )
+    check:
+      rm.incomingBufferCount == 0
+      rm.incomingBufferBytes == 0
+      rm.outgoingRepairBufferBytes == 0
+
+  asyncTest "messages over the limits are not sent":
+    let longId = 'x'.repeat(MaxMessageIdLength + 1)
+    let wrapped = await rm.wrapOutgoingMessage(@[byte(1)], longId, testChannel)
+    check:
+      wrapped.isErr()
+      wrapped.error == SdsErrorCode.invalidArgument
+      rm.channels[testChannel].messageHistory.len == 0
+
+    let longChannel =
+      await rm.wrapOutgoingMessage(@[byte(1)], "m0", 'c'.repeat(MaxChannelIdLength + 1))
+    check:
+      longChannel.isErr()
+      longChannel.error == SdsErrorCode.invalidArgument
+
+    check newReliabilityManager(participantId = 'p'.repeat(MaxSenderIdLength + 1)).isErr()
+
+    let bigBloom = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(
+        bloomFilterCapacity = 100_000, maxMessageHistory = 100_000
+      ),
+    ).get()
+    defer:
+      await bigBloom.cleanup()
+    let tooBig = await bigBloom.wrapOutgoingMessage(
+      newSeq[byte](MaxMessageSize), "m0", testChannel
+    )
+    check:
+      tooBig.isErr()
+      tooBig.error == SdsErrorCode.messageTooLarge
+      bigBloom.channels[testChannel].outgoingBuffer.len == 0
+      bigBloom.channels[testChannel].messageHistory.len == 0
+
+  asyncTest "oversized retrieval hints are not sent":
+    check (await rm.wrapOutgoingMessage(@[byte(1)], "m0", testChannel)).isOk()
+    rm.onRetrievalHint = proc(messageId: SdsMessageID): seq[byte] {.gcsafe.} =
+      newSeq[byte](MaxRetrievalHintLength + 1)
+    let wrapped = await rm.wrapOutgoingMessage(@[byte(2)], "m1", testChannel)
+    check wrapped.isOk()
+    let msg = deserializeMessage(wrapped.get()).get()
+    check:
+      msg.causalHistory.len == 1
+      msg.causalHistory[0].retrievalHint.len == 0
+
   asyncTest "expired repair requests return the repair budget":
     let fast = newReliabilityManager(
       participantId = "alice",
@@ -1767,12 +1861,29 @@ suite "Buffer Limits":
         res.isErr()
         res.error == SdsErrorCode.messageTooLarge
 
+    var tooMany: seq[string]
+    for i in 0 .. MaxHistoryEntries:
+      tooMany.add("d" & $i)
+    for wire in [
+      pending("m3", tooMany),
+      pending("m4", @["dep"], channelId = 'c'.repeat(MaxChannelIdLength + 1)),
+    ]:
+      let res = await rm.unwrapReceivedMessage(wire)
+      check:
+        res.isErr()
+        res.error == SdsErrorCode.messageTooLarge
+
     check:
       rm.incomingBufferCount == 0
       rm.outgoingRepairBufferBytes == 0
+      rm.channels.len == 1
 
+    let roomy = newReliabilityManager(participantId = "alice").get()
+    defer:
+      await roomy.cleanup()
     let maxId = 'x'.repeat(MaxMessageIdLength)
-    check (await rm.unwrapReceivedMessage(pending(maxId, @[]))).isOk()
+    check (await roomy.unwrapReceivedMessage(pending(maxId, @["dep"]))).isOk()
+    check maxId in roomy.channels[testChannel].incomingBuffer
 
   asyncTest "oversized metadata is rejected on receive":
     var deps: seq[string]

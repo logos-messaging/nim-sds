@@ -50,6 +50,37 @@ suite "Persistence: write → restart → read-back":
       second.incomingBufferBytes == bytes
       second.outgoingRepairBufferBytes == repairBytes
 
+  asyncTest "restored incoming buffer keeps its eviction order":
+    let store = newInMemoryStore()
+    let config = ReliabilityConfig.init(maxIncomingBufferMessages = 2)
+    proc pendingWire(i: int): seq[byte] =
+      serializeMessage(
+        SdsMessage.init(
+          messageId = "m" & $i,
+          lamportTimestamp = 1,
+          causalHistory = @[HistoryEntry(messageId: "missing" & $i, senderId: "bob")],
+          channelId = testChannel,
+          content = @[byte(i)],
+          bloomFilter = @[],
+        )
+      ).get()
+
+    for attempt in 0 ..< 8:
+      let first = newV2Manager(store, config)
+      check (await first.resetReliabilityManager()).isOk()
+      check (await first.unwrapReceivedMessage(pendingWire(10 * attempt))).isOk()
+      check (await first.unwrapReceivedMessage(pendingWire(10 * attempt + 1))).isOk()
+      await first.cleanup()
+
+      let second = newV2Manager(store, config)
+      check (await second.unwrapReceivedMessage(pendingWire(10 * attempt + 2))).isOk()
+      let buffer = second.channels[testChannel].incomingBuffer
+      check:
+        ("m" & $(10 * attempt)) notin buffer
+        ("m" & $(10 * attempt + 1)) in buffer
+        ("m" & $(10 * attempt + 2)) in buffer
+      await second.cleanup()
+
   asyncTest "tick monitors a restored channel after it is ensured":
     let store = newInMemoryStore()
     let first = newV2Manager(store)
