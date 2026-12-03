@@ -36,6 +36,8 @@ proc newReliabilityManager*(
   ## `participantId` is REQUIRED (see `ReliabilityManager.new`).
   ## `persistence` defaults to a no-op backend; supply a real one to durably
   ## store SDS state across restarts.
+  if participantId.len > MaxSenderIdLength:
+    return err(SdsErrorCode.invalidArgument)
   try:
     let rm = ReliabilityManager.new(participantId, config, persistence)
     return ok(rm)
@@ -55,6 +57,24 @@ proc isAcknowledged*(
     return rbf.get().contains(msg.message.messageId)
 
   return false
+
+proc isValid(entry: HistoryEntry): bool =
+  entry.messageId.len <= MaxMessageIdLength and entry.senderId.len <= MaxSenderIdLength and
+    entry.retrievalHint.len <= MaxRetrievalHintLength
+
+proc hasValidFieldLengths(msg: SdsMessage): bool =
+  if msg.messageId.len > MaxMessageIdLength or msg.senderId.len > MaxSenderIdLength or
+      msg.channelId.len > MaxChannelIdLength or
+      msg.causalHistory.len > MaxHistoryEntries or
+      msg.repairRequest.len > MaxHistoryEntries:
+    return false
+  for entry in msg.causalHistory:
+    if not entry.isValid():
+      return false
+  for entry in msg.repairRequest:
+    if not entry.isValid():
+      return false
+  true
 
 proc reviewAckStatus(
     rm: ReliabilityManager, msg: SdsMessage
@@ -119,6 +139,8 @@ proc wrapMessage(
   let isSync = message.len == 0
   if message.len > MaxMessageSize:
     return err(SdsErrorCode.messageTooLarge)
+  if messageId.len > MaxMessageIdLength:
+    return err(SdsErrorCode.invalidArgument)
 
   try:
     if not lockHeld:
@@ -168,7 +190,7 @@ proc wrapMessage(
           expiredKeys.add(eligible[i][0])
         for key in expiredKeys:
           if not isSync:
-            channel.outgoingRepairBuffer.del(key)
+            rm.removeOutgoingRepair(channel, key)
           # Phase 2B: in-memory deletion only; op-end trySaveMeta covers it.
 
         let causalHistory = (
@@ -185,6 +207,10 @@ proc wrapMessage(
           senderId = rm.participantId,
           repairRequest = repairReqs,
         )
+        let serialized = serializeMessage(msg).valueOr:
+          return err(error)
+        if serialized.len > MaxMessageSize + MaxMessageMetadataSize:
+          return err(SdsErrorCode.messageTooLarge)
 
         if not isSync:
           let unackMsg = UnacknowledgedMessage.init(
@@ -206,8 +232,6 @@ proc wrapMessage(
         await rm.trySaveMeta(channelId, channel)
         await rm.tryUpdateHistory(channelId)
 
-        let serialized = serializeMessage(msg).valueOr:
-          return err(error)
         for key in expiredKeys:
           if isSync:
             channel.repairRequestAttempts[key] = now
@@ -356,7 +380,7 @@ proc processIncomingBuffer(
       for msgId in processed:
         # Phase 2B: in-memory deletion only; parent op's trySaveMeta covers
         # the drained buffer state.
-        channel.incomingBuffer.del(msgId)
+        rm.removeIncoming(channel, msgId)
       ok()
     finally:
       rm.lock.release()
@@ -366,7 +390,7 @@ proc processIncomingBuffer(
     err(SdsErrorCode.internalError)
 
 proc queueMissingRepairs(
-    rm: ReliabilityManager, channel: ChannelContext,
+    rm: ReliabilityManager, channelId: SdsChannelID, channel: ChannelContext,
     missingDeps: seq[HistoryEntry], now: Time,
 ) =
   if rm.participantId.len == 0:
@@ -376,8 +400,11 @@ proc queueMissingRepairs(
       let delay = computeTReq(
         rm.participantId, dep.messageId, rm.config.repairTMin, rm.config.repairTMax,
       )
-      channel.outgoingRepairBuffer[dep.messageId] =
-        OutgoingRepairEntry(outHistEntry: dep, minTimeRepairReq: now + delay)
+      let entry = OutgoingRepairEntry(outHistEntry: dep, minTimeRepairReq: now + delay)
+      if not rm.addOutgoingRepair(channelId, channel, dep.messageId, entry):
+        warn "Outgoing repair buffer budget exhausted, skipping repair request",
+          messageId = dep.messageId
+        return
 
 proc unwrapReceivedMessage*(
     rm: ReliabilityManager,
@@ -394,12 +421,17 @@ proc unwrapReceivedMessage*(
     ]
 ] {.async: (raises: []).} =
   ## Decodes and optionally authorizes before processing reliability metadata.
+  if message.len > MaxMessageSize + MaxMessageMetadataSize or
+      message.len > rm.config.maxIncomingBufferBytes:
+    return err(SdsErrorCode.messageTooLarge)
   try:
     let channelId = extractChannelId(message).valueOr:
       return err(SdsErrorCode.notSds)
 
     let msg = deserializeMessage(message).valueOr:
       return err(SdsErrorCode.notSds)
+    if msg.content.len > MaxMessageSize or not msg.hasValidFieldLengths():
+      return err(SdsErrorCode.messageTooLarge)
 
     if not rm.authorizer.authorize.isNil():
       let accepted = rm.authorizer.authorize(msg, authorizationContext).valueOr:
@@ -423,7 +455,7 @@ proc unwrapReceivedMessage*(
     # so rebroadcasts cancel redundant responses on peers that already have the message.
     # Phase 2B: in-memory deletes only; op-end trySaveMeta covers it.
     if not isSync:
-      channel.outgoingRepairBuffer.del(msg.messageId)
+      rm.removeOutgoingRepair(channel, msg.messageId)
       channel.incomingRepairBuffer.del(msg.messageId)
 
     if not isSync and msg.messageId in channel.messageHistory:
@@ -452,7 +484,7 @@ proc unwrapReceivedMessage*(
     for repairEntry in msg.repairRequest:
       # Remove from our own outgoing repair buffer (someone else is also requesting).
       # Phase 2B: in-memory delete only; op-end trySaveMeta covers it.
-      channel.outgoingRepairBuffer.del(repairEntry.messageId)
+      rm.removeOutgoingRepair(channel, repairEntry.messageId)
       if repairEntry.messageId in channel.messageHistory and rm.participantId.len > 0 and
           repairEntry.senderId.len > 0:
         if isInResponseGroup(
@@ -478,6 +510,7 @@ proc unwrapReceivedMessage*(
               channel.incomingRepairBuffer[repairEntry.messageId] = inEntry
 
     var missingDeps = rm.checkDependencies(msg.causalHistory, channelId)
+    var evictedFrom: seq[SdsChannelID]
 
     if isSync:
       if missingDeps.len > 0:
@@ -487,7 +520,7 @@ proc unwrapReceivedMessage*(
 
         # A sync is never buffered, but its missing content dependencies
         # still need to be fetched and may be requested through SDS-R.
-        rm.queueMissingRepairs(channel, missingDeps, now)
+        rm.queueMissingRepairs(channelId, channel, missingDeps, now)
     elif missingDeps.len == 0:
       var depsInBuffer = false
       for msgId, entry in channel.incomingBuffer.pairs():
@@ -496,9 +529,14 @@ proc unwrapReceivedMessage*(
           break
       if depsInBuffer:
         let entry =
-          IncomingMessage.init(message = msg, missingDeps = initHashSet[SdsMessageID]())
+          IncomingMessage.init(
+            message = msg,
+            missingDeps = initHashSet[SdsMessageID](),
+            wireSize = message.len,
+          )
         # Phase 2B: in-memory insert only; op-end trySaveMeta covers it.
-        channel.incomingBuffer[msg.messageId] = entry
+        evictedFrom = rm.addIncoming(channel, entry).valueOr:
+          return err(error)
       else:
         (await rm.addToHistory(msg, channelId)).isOkOr:
           return err(error)
@@ -516,21 +554,27 @@ proc unwrapReceivedMessage*(
             rm.onMessageReady(msg.messageId, channelId)
     else:
       let entry = IncomingMessage.init(
-        message = msg, missingDeps = missingDeps.getMessageIds().toHashSet()
+        message = msg,
+        missingDeps = missingDeps.getMessageIds().toHashSet(),
+        wireSize = message.len,
       )
       # Phase 2B: in-memory insert only; op-end trySaveMeta covers it.
-      channel.incomingBuffer[msg.messageId] = entry
+      evictedFrom = rm.addIncoming(channel, entry).valueOr:
+        return err(error)
       if not rm.onMissingDependencies.isNil():
         {.cast(raises: []).}:
           rm.onMissingDependencies(msg.messageId, missingDeps, channelId)
 
       # SDS-R: add missing deps to outgoing repair buffer
-      rm.queueMissingRepairs(channel, missingDeps, now)
+      rm.queueMissingRepairs(channelId, channel, missingDeps, now)
 
     # Op end: one meta snapshot + one history flush, paired under the
     # lock. The flush is the single point where any cascade-driven
     # appends/evicts hit disk (R2 queue absorbs failures).
     await rm.trySaveMeta(channelId, channel)
+    for id in evictedFrom:
+      if id != channelId and id in rm.channels:
+        await rm.trySaveMeta(id, rm.channels[id])
     await rm.tryUpdateHistory(channelId)
 
     let payload = if isSync: none(seq[byte]) else: some(msg.content)
@@ -561,7 +605,7 @@ proc markDependenciesMet*(
           channel.incomingBuffer[pendingId].missingDeps.excl(msgId)
 
       # SDS-R: clear from repair buffers (dependency now met).
-      channel.outgoingRepairBuffer.del(msgId)
+      rm.removeOutgoingRepair(channel, msgId)
       channel.incomingRepairBuffer.del(msgId)
 
     (await rm.processIncomingBuffer(channelId)).isOkOr:
@@ -737,7 +781,7 @@ proc runRepairSweep*(
             if now - entry.minTimeRepairReq > tMaxDuration:
               toRemove.add(msgId)
           for msgId in toRemove:
-            channel.outgoingRepairBuffer.del(msgId)
+            rm.removeOutgoingRepair(channel, msgId)
             dirty = true
         except CatchableError:
           error "Error in repair sweep for channel",
@@ -787,9 +831,7 @@ proc resetReliabilityManager*(
           channel.lamportTimestamp = 0
           channel.messageHistory.clear()
           channel.outgoingBuffer.setLen(0)
-          channel.incomingBuffer.clear()
-          channel.outgoingRepairBuffer.clear()
-          channel.incomingRepairBuffer.clear()
+          rm.clearBuffers(channel)
           channel.pendingHistoryAppends.clear()
           channel.pendingHistoryEvicts.clear()
           channel.bloomFilter = RollingBloomFilter.init(

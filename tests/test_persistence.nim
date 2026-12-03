@@ -22,6 +22,65 @@ proc newV2Manager(
     .get()
 
 suite "Persistence: write → restart → read-back":
+  asyncTest "restored incoming buffer is charged to the budget":
+    let store = newInMemoryStore()
+    let first = newV2Manager(store)
+    for i in 0 ..< 2:
+      let wire = serializeMessage(
+        SdsMessage.init(
+          messageId = "m" & $i,
+          lamportTimestamp = 1,
+          causalHistory = @[HistoryEntry(messageId: "missing" & $i, senderId: "bob")],
+          channelId = testChannel,
+          content = @[byte(i)],
+          bloomFilter = @[],
+        )
+      ).get()
+      check (await first.unwrapReceivedMessage(wire)).isOk()
+    let bytes = first.incomingBufferBytes
+    let repairBytes = first.outgoingRepairBufferBytes
+    check bytes > 0
+    await first.cleanup()
+    check first.incomingBufferBytes == 0
+
+    let second = newV2Manager(store)
+    check (await second.ensureChannel(testChannel)).isOk()
+    check:
+      second.incomingBufferCount == 2
+      second.incomingBufferBytes == bytes
+      second.outgoingRepairBufferBytes == repairBytes
+
+  asyncTest "restored incoming buffer keeps its eviction order":
+    let store = newInMemoryStore()
+    let config = ReliabilityConfig.init(maxIncomingBufferMessages = 2)
+    proc pendingWire(i: int): seq[byte] =
+      serializeMessage(
+        SdsMessage.init(
+          messageId = "m" & $i,
+          lamportTimestamp = 1,
+          causalHistory = @[HistoryEntry(messageId: "missing" & $i, senderId: "bob")],
+          channelId = testChannel,
+          content = @[byte(i)],
+          bloomFilter = @[],
+        )
+      ).get()
+
+    for attempt in 0 ..< 8:
+      let first = newV2Manager(store, config)
+      check (await first.resetReliabilityManager()).isOk()
+      check (await first.unwrapReceivedMessage(pendingWire(10 * attempt))).isOk()
+      check (await first.unwrapReceivedMessage(pendingWire(10 * attempt + 1))).isOk()
+      await first.cleanup()
+
+      let second = newV2Manager(store, config)
+      check (await second.unwrapReceivedMessage(pendingWire(10 * attempt + 2))).isOk()
+      let buffer = second.channels[testChannel].incomingBuffer
+      check:
+        ("m" & $(10 * attempt)) notin buffer
+        ("m" & $(10 * attempt + 1)) in buffer
+        ("m" & $(10 * attempt + 2)) in buffer
+      await second.cleanup()
+
   asyncTest "tick monitors a restored channel after it is ensured":
     let store = newInMemoryStore()
     let first = newV2Manager(store)

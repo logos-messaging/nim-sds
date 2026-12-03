@@ -1,4 +1,4 @@
-import std/tables
+import std/[tables, deques]
 import chronos
 import ./sds_message_id
 import ./history_entry
@@ -10,6 +10,8 @@ import ./authorizer
 export
   sds_message_id, history_entry, callbacks, reliability_config, channel_context,
   persistence, authorizer
+
+type IncomingRef* = tuple[bufferSeq: uint64, channelId: SdsChannelID, messageId: SdsMessageID]
 
 type ReliabilityManager* = ref object
   channels*: Table[SdsChannelID, ChannelContext]
@@ -35,6 +37,12 @@ type ReliabilityManager* = ref object
   onChannelRetrievalHint*: ChannelRetrievalHintProvider
   onRepairReady*: RepairReadyCallback
   authorizer*: Authorizer
+  incomingBufferBytes*: int
+  incomingBufferCount*: int
+  incomingBufferSeq*: uint64
+  incomingOrder*: Deque[IncomingRef]
+    ## Buffered messages oldest first; entries already removed are skipped.
+  outgoingRepairBufferBytes*: int
 
 proc new*(
     T: type ReliabilityManager,
