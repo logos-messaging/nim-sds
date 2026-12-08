@@ -188,10 +188,6 @@ proc wrapMessage(
         for i in 0 ..< take:
           repairReqs.add(eligible[i][1].outHistEntry)
           expiredKeys.add(eligible[i][0])
-        for key in expiredKeys:
-          if not isSync:
-            rm.removeOutgoingRepair(channel, key)
-          # Phase 2B: in-memory deletion only; op-end trySaveMeta covers it.
 
         let causalHistory = (
           await rm.getRecentHistoryEntries(rm.config.maxCausalHistory, channelId)
@@ -213,6 +209,8 @@ proc wrapMessage(
           return err(SdsErrorCode.messageTooLarge)
 
         if not isSync:
+          for key in expiredKeys:
+            rm.removeOutgoingRepair(channelId, channel, key)
           let unackMsg = UnacknowledgedMessage.init(
             message = msg, sendTime = getTime(), resendAttempts = 0
           )
@@ -380,7 +378,7 @@ proc processIncomingBuffer(
       for msgId in processed:
         # Phase 2B: in-memory deletion only; parent op's trySaveMeta covers
         # the drained buffer state.
-        rm.removeIncoming(channel, msgId)
+        rm.removeIncoming(channelId, channel, msgId)
       ok()
     finally:
       rm.lock.release()
@@ -421,8 +419,7 @@ proc unwrapReceivedMessage*(
     ]
 ] {.async: (raises: []).} =
   ## Decodes and optionally authorizes before processing reliability metadata.
-  if message.len > MaxMessageSize + MaxMessageMetadataSize or
-      message.len > rm.config.maxIncomingBufferBytesPerChannel:
+  if message.len > MaxMessageSize + MaxMessageMetadataSize:
     return err(SdsErrorCode.messageTooLarge)
   try:
     let channelId = extractChannelId(message).valueOr:
@@ -456,7 +453,7 @@ proc unwrapReceivedMessage*(
     # so rebroadcasts cancel redundant responses on peers that already have the message.
     # Phase 2B: in-memory deletes only; op-end trySaveMeta covers it.
     if not isSync:
-      rm.removeOutgoingRepair(channel, msg.messageId)
+      rm.removeOutgoingRepair(channelId, channel, msg.messageId)
       channel.incomingRepairBuffer.del(msg.messageId)
 
     if not isSync and msg.messageId in channel.messageHistory:
@@ -485,7 +482,7 @@ proc unwrapReceivedMessage*(
     for repairEntry in msg.repairRequest:
       # Remove from our own outgoing repair buffer (someone else is also requesting).
       # Phase 2B: in-memory delete only; op-end trySaveMeta covers it.
-      rm.removeOutgoingRepair(channel, repairEntry.messageId)
+      rm.removeOutgoingRepair(channelId, channel, repairEntry.messageId)
       if repairEntry.messageId in channel.messageHistory and rm.participantId.len > 0 and
           repairEntry.senderId.len > 0:
         if isInResponseGroup(
@@ -535,7 +532,7 @@ proc unwrapReceivedMessage*(
             missingDeps = initHashSet[SdsMessageID](),
           )
         # Phase 2B: in-memory insert only; op-end trySaveMeta covers it.
-        evictedFrom = rm.addIncoming(channel, entry).valueOr:
+        evictedFrom = rm.addIncoming(channelId, channel, entry).valueOr:
           return err(error)
       else:
         (await rm.addToHistory(msg, channelId)).isOkOr:
@@ -558,7 +555,7 @@ proc unwrapReceivedMessage*(
         missingDeps = missingDeps.getMessageIds().toHashSet(),
       )
       # Phase 2B: in-memory insert only; op-end trySaveMeta covers it.
-      evictedFrom = rm.addIncoming(channel, entry).valueOr:
+      evictedFrom = rm.addIncoming(channelId, channel, entry).valueOr:
         return err(error)
       if not rm.onMissingDependencies.isNil():
         {.cast(raises: []).}:
@@ -604,7 +601,7 @@ proc markDependenciesMet*(
           channel.incomingBuffer[pendingId].missingDeps.excl(msgId)
 
       # SDS-R: clear from repair buffers (dependency now met).
-      rm.removeOutgoingRepair(channel, msgId)
+      rm.removeOutgoingRepair(channelId, channel, msgId)
       channel.incomingRepairBuffer.del(msgId)
 
     (await rm.processIncomingBuffer(channelId)).isOkOr:
@@ -780,7 +777,7 @@ proc runRepairSweep*(
             if now - entry.minTimeRepairReq > tMaxDuration:
               toRemove.add(msgId)
           for msgId in toRemove:
-            rm.removeOutgoingRepair(channel, msgId)
+            rm.removeOutgoingRepair(channelId, channel, msgId)
             dirty = true
         except CatchableError:
           error "Error in repair sweep for channel",
@@ -830,7 +827,7 @@ proc resetReliabilityManager*(
           channel.lamportTimestamp = 0
           channel.messageHistory.clear()
           channel.outgoingBuffer.setLen(0)
-          rm.clearBuffers(channel)
+          rm.clearBuffers(channelId, channel)
           channel.pendingHistoryAppends.clear()
           channel.pendingHistoryEvicts.clear()
           channel.bloomFilter = RollingBloomFilter.init(

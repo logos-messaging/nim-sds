@@ -46,9 +46,37 @@ proc isRegistered(
 ): bool =
   rm.channels.getOrDefault(channelId) == channel
 
+proc trackEvictable(rm: ReliabilityManager, channelId: SdsChannelID, channel: ChannelContext) =
+  if channel.incomingBufferBytes > rm.config.minIncomingBufferBytesPerChannel:
+    rm.incomingEvictable.incl(channelId)
+  else:
+    rm.incomingEvictable.excl(channelId)
+  if channel.outgoingRepairBufferBytes > rm.config.minOutgoingRepairBufferBytesPerChannel:
+    rm.repairEvictable.incl(channelId)
+  else:
+    rm.repairEvictable.excl(channelId)
+
+proc largestOf(
+    rm: ReliabilityManager, candidates: HashSet[SdsChannelID], incoming: bool
+): Opt[(SdsChannelID, ChannelContext)] =
+  var
+    best = Opt.none((SdsChannelID, ChannelContext))
+    bestBytes = 0
+  for id in candidates:
+    let channel = rm.channels.getOrDefault(id)
+    if channel.isNil():
+      continue
+    let bytes =
+      if incoming: channel.incomingBufferBytes else: channel.outgoingRepairBufferBytes
+    if bytes > bestBytes:
+      best = Opt.some((id, channel))
+      bestBytes = bytes
+  best
+
 proc isLive(channel: ChannelContext, r: IncomingRef): bool =
-  r.messageId in channel.incomingBuffer and
-    channel.incomingBuffer.getOrDefault(r.messageId).bufferSeq == r.bufferSeq
+  channel.incomingBuffer.withValue(r.messageId, entry):
+    return entry.bufferSeq == r.bufferSeq
+  false
 
 proc compactIncomingOrder(channel: ChannelContext) =
   if channel.incomingOrder.len <= 2 * channel.incomingBuffer.len + IncomingOrderSlack:
@@ -60,15 +88,22 @@ proc compactIncomingOrder(channel: ChannelContext) =
   channel.incomingOrder = live
 
 proc removeIncoming*(
-    rm: ReliabilityManager, channel: ChannelContext, msgId: SdsMessageID
+    rm: ReliabilityManager,
+    channelId: SdsChannelID,
+    channel: ChannelContext,
+    msgId: SdsMessageID,
 ) =
   ## Removes a buffered message and returns its bytes to the budget.
-  if msgId in channel.incomingBuffer:
-    let cost = channel.incomingBuffer.getOrDefault(msgId).costBytes
-    rm.incomingBufferBytes -= cost
-    channel.incomingBufferBytes -= cost
-    channel.incomingBuffer.del(msgId)
-    channel.compactIncomingOrder()
+  var cost = 0
+  channel.incomingBuffer.withValue(msgId, entry):
+    cost = entry.costBytes
+  do:
+    return
+  rm.incomingBufferBytes -= cost
+  channel.incomingBufferBytes -= cost
+  channel.incomingBuffer.del(msgId)
+  channel.compactIncomingOrder()
+  rm.trackEvictable(channelId, channel)
 
 proc evictOldestIncoming(
     rm: ReliabilityManager, channelId: SdsChannelID, channel: ChannelContext
@@ -78,30 +113,23 @@ proc evictOldestIncoming(
     if channel.isLive(r):
       warn "Incoming buffer budget exhausted, dropping oldest buffered message",
         channelId = channelId, messageId = r.messageId
-      rm.removeIncoming(channel, r.messageId)
+      rm.removeIncoming(channelId, channel, r.messageId)
       return true
   false
 
-proc largestIncomingChannel(
-    rm: ReliabilityManager
-): Opt[(SdsChannelID, ChannelContext)] =
-  var best = Opt.none((SdsChannelID, ChannelContext))
-  for id, channel in rm.channels:
-    if channel.incomingBufferBytes > 0 and
-        (best.isNone() or channel.incomingBufferBytes > best.get()[1].incomingBufferBytes):
-      best = Opt.some((id, channel))
-  best
-
 proc addIncoming*(
-    rm: ReliabilityManager, channel: ChannelContext, entry: IncomingMessage
+    rm: ReliabilityManager,
+    channelId: SdsChannelID,
+    channel: ChannelContext,
+    entry: IncomingMessage,
 ): Result[seq[SdsChannelID], SdsErrorCode] =
   ## Buffers a message. Past the channel's share it drops the channel's oldest
-  ## message; past the shared budget, the oldest message of the channel using
-  ## the most. Returns the channels evicted from. A message that is already
-  ## buffered, or whose channel was removed, is left as is.
-  let
-    channelId = entry.message.channelId
-    msgId = entry.message.messageId
+  ## message. Past the shared budget it drops the oldest message of the channel
+  ## using the most above its reserved minimum, then of this channel; if that
+  ## cannot make room, the message is not buffered. Returns the channels
+  ## evicted from. A message that is already buffered, or whose channel was
+  ## removed, is left as is.
+  let msgId = entry.message.messageId
   if not rm.isRegistered(channelId, channel) or msgId in channel.incomingBuffer:
     return ok(newSeq[SdsChannelID]())
   let cost = incomingCost(entry.message)
@@ -113,10 +141,16 @@ proc addIncoming*(
     if channelId notin evictedFrom:
       evictedFrom.add(channelId)
   while rm.incomingBufferBytes + cost > rm.config.maxIncomingBufferBytes:
-    let (victimId, victim) = rm.largestIncomingChannel().valueOr:
-      break
+    var (victimId, victim) = rm.largestOf(rm.incomingEvictable, incoming = true).valueOr:
+      (channelId, channel)
+    if victim == channel and
+        rm.config.maxIncomingBufferBytes - rm.incomingBufferBytes +
+          channel.incomingBufferBytes < cost:
+      warn "Incoming buffer budget exhausted, not buffering message",
+        channelId = channelId, messageId = msgId
+      return ok(evictedFrom)
     if not rm.evictOldestIncoming(victimId, victim):
-      break
+      return ok(evictedFrom)
     if victimId notin evictedFrom:
       evictedFrom.add(victimId)
   var buffered = entry
@@ -127,17 +161,25 @@ proc addIncoming*(
   channel.incomingOrder.addLast((buffered.bufferSeq, msgId))
   channel.incomingBufferBytes += cost
   rm.incomingBufferBytes += cost
+  rm.trackEvictable(channelId, channel)
   ok(evictedFrom)
 
 proc removeOutgoingRepair*(
-    rm: ReliabilityManager, channel: ChannelContext, msgId: SdsMessageID
+    rm: ReliabilityManager,
+    channelId: SdsChannelID,
+    channel: ChannelContext,
+    msgId: SdsMessageID,
 ) =
   ## Removes a queued repair request and returns its bytes to the budget.
-  if msgId in channel.outgoingRepairBuffer:
-    let cost = repairCost(channel.outgoingRepairBuffer.getOrDefault(msgId))
-    rm.outgoingRepairBufferBytes -= cost
-    channel.outgoingRepairBytes -= cost
-    channel.outgoingRepairBuffer.del(msgId)
+  var cost = 0
+  channel.outgoingRepairBuffer.withValue(msgId, entry):
+    cost = repairCost(entry[])
+  do:
+    return
+  rm.outgoingRepairBufferBytes -= cost
+  channel.outgoingRepairBufferBytes -= cost
+  channel.outgoingRepairBuffer.del(msgId)
+  rm.trackEvictable(channelId, channel)
 
 proc addOutgoingRepair*(
     rm: ReliabilityManager,
@@ -146,31 +188,47 @@ proc addOutgoingRepair*(
     msgId: SdsMessageID,
     entry: OutgoingRepairEntry,
 ): bool =
-  ## Queues a repair request. Returns false if the channel's share or the
-  ## shared budget has no room for it, or the channel was removed.
+  ## Queues a repair request. Past the shared budget it drops a request of a
+  ## channel that uses more, above its reserved minimum. Returns false if the
+  ## channel's share has no room, no room can be made, or the channel was
+  ## removed.
   if not rm.isRegistered(channelId, channel):
     return false
-  rm.removeOutgoingRepair(channel, msgId)
+  rm.removeOutgoingRepair(channelId, channel, msgId)
   let cost = repairCost(entry)
-  if rm.outgoingRepairBufferBytes + cost > rm.config.maxOutgoingRepairBufferBytes or
-      channel.outgoingRepairBytes + cost >
+  if channel.outgoingRepairBufferBytes + cost >
       rm.config.maxOutgoingRepairBufferBytesPerChannel:
     return false
+  while rm.outgoingRepairBufferBytes + cost > rm.config.maxOutgoingRepairBufferBytes:
+    let (victimId, victim) = rm.largestOf(rm.repairEvictable, incoming = false).valueOr:
+      return false
+    if victim == channel or
+        victim.outgoingRepairBufferBytes <= channel.outgoingRepairBufferBytes + cost:
+      return false
+    var dropped: SdsMessageID
+    for id in victim.outgoingRepairBuffer.keys:
+      dropped = id
+      break
+    warn "Outgoing repair buffer budget exhausted, dropping repair request",
+      channelId = victimId, messageId = dropped
+    rm.removeOutgoingRepair(victimId, victim, dropped)
   channel.outgoingRepairBuffer[msgId] = entry
   rm.outgoingRepairBufferBytes += cost
-  channel.outgoingRepairBytes += cost
+  channel.outgoingRepairBufferBytes += cost
+  rm.trackEvictable(channelId, channel)
   true
 
-proc clearBuffers*(rm: ReliabilityManager, channel: ChannelContext) =
+proc clearBuffers*(rm: ReliabilityManager, channelId: SdsChannelID, channel: ChannelContext) =
   ## Empties a channel's incoming and repair buffers, returning their bytes.
   rm.incomingBufferBytes -= channel.incomingBufferBytes
   channel.incomingBufferBytes = 0
-  rm.outgoingRepairBufferBytes -= channel.outgoingRepairBytes
-  channel.outgoingRepairBytes = 0
+  rm.outgoingRepairBufferBytes -= channel.outgoingRepairBufferBytes
+  channel.outgoingRepairBufferBytes = 0
   channel.incomingBuffer.clear()
   channel.incomingOrder.clear()
   channel.outgoingRepairBuffer.clear()
   channel.incomingRepairBuffer.clear()
+  rm.trackEvictable(channelId, channel)
 
 proc snapshotMeta(channel: ChannelContext): ChannelMeta {.gcsafe, raises: [].} =
   ## Captures the current in-memory state of a `ChannelContext` as a
@@ -333,7 +391,7 @@ proc cleanup*(rm: ReliabilityManager) {.async: (raises: []).} =
     try:
       for channelId, channel in rm.channels:
         channel.outgoingBuffer.setLen(0)
-        rm.clearBuffers(channel)
+        rm.clearBuffers(channelId, channel)
         channel.messageHistory.clear()
         channel.pendingHistoryAppends.clear()
         channel.pendingHistoryEvicts.clear()
@@ -630,7 +688,7 @@ proc getOrCreateChannel*(
         evictedFrom: seq[SdsChannelID]
         dropped = false
       for incoming in data.meta.incomingBuffer:
-        let evicted = rm.addIncoming(channel, incoming).valueOr:
+        let evicted = rm.addIncoming(channelId, channel, incoming).valueOr:
           warn "Dropping restored buffered message over budget",
             channelId = channelId, messageId = incoming.message.messageId
           dropped = true
@@ -685,7 +743,7 @@ proc removeChannel*(
         if channelId in rm.channels:
           let channel = rm.channels[channelId]
           channel.outgoingBuffer.setLen(0)
-          rm.clearBuffers(channel)
+          rm.clearBuffers(channelId, channel)
           channel.messageHistory.clear()
           channel.pendingHistoryAppends.clear()
           channel.pendingHistoryEvicts.clear()

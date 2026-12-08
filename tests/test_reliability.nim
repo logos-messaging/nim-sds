@@ -20,6 +20,23 @@ proc seedBloom(
   for i in 0 ..< n:
     ch.bloomFilter.add(prefix & $i)
 
+proc checkBudgets(rm: ReliabilityManager) =
+  var incoming, repair: int
+  for _, channel in rm.channels:
+    var channelIncoming, channelRepair: int
+    for _, entry in channel.incomingBuffer:
+      channelIncoming += entry.costBytes
+    for _, entry in channel.outgoingRepairBuffer:
+      channelRepair += repairCost(entry)
+    check:
+      channel.incomingBufferBytes == channelIncoming
+      channel.outgoingRepairBufferBytes == channelRepair
+    incoming += channelIncoming
+    repair += channelRepair
+  check:
+    rm.incomingBufferBytes == incoming
+    rm.outgoingRepairBufferBytes == repair
+
 proc dueSync(rm: ReliabilityManager, channelId: SdsChannelID): Future[Result[seq[byte], SdsErrorCode]] {.async.} =
   let channel = rm.channels[channelId]
   channel.lastSyncActivity = getTime() - rm.config.syncMessageInterval - initDuration(seconds = 1)
@@ -45,6 +62,7 @@ suite "Core Operations":
 
   asyncTeardown:
     if not rm.isNil:
+      rm.checkBudgets()
       await rm.cleanup()
 
   asyncTest "can create with default config":
@@ -270,9 +288,14 @@ suite "Core Operations":
     channel.syncJitter = initDuration(seconds = 10)
     channel.lastSyncActivity = getTime()
     channel.lastSyncSent = getTime() - rm.config.syncMessageInterval - initDuration(seconds = 1)
-    channel.outgoingRepairBuffer["missing"] = OutgoingRepairEntry(
-      outHistEntry: HistoryEntry(messageId: "missing"),
-      minTimeRepairReq: getTime() - initDuration(seconds = 1),
+    check rm.addOutgoingRepair(
+      testChannel,
+      channel,
+      "missing",
+      OutgoingRepairEntry(
+        outHistEntry: HistoryEntry(messageId: "missing"),
+        minTimeRepairReq: getTime() - initDuration(seconds = 1),
+      ),
     )
     let events = (await rm.tick()).events
     check events.len == 1
@@ -285,9 +308,14 @@ suite "Core Operations":
     rm.config.maxRepairRequests = 2
     let deadline = getTime() - initDuration(seconds = 10)
     for i in 0 ..< 5:
-      channel.outgoingRepairBuffer["repair-" & $i] = OutgoingRepairEntry(
-        outHistEntry: HistoryEntry(messageId: "repair-" & $i),
-        minTimeRepairReq: deadline + initDuration(seconds = i),
+      check rm.addOutgoingRepair(
+        testChannel,
+        channel,
+        "repair-" & $i,
+        OutgoingRepairEntry(
+          outHistEntry: HistoryEntry(messageId: "repair-" & $i),
+          minTimeRepairReq: deadline + initDuration(seconds = i),
+        ),
       )
     var requested = initHashSet[SdsMessageID]()
     for round in 0 ..< 3:
@@ -593,6 +621,7 @@ suite "Reliability Mechanisms":
 
   asyncTeardown:
     if not rm.isNil:
+      rm.checkBudgets()
       await rm.cleanup()
 
   asyncTest "dependency detection and resolution":
@@ -1039,6 +1068,7 @@ suite "Periodic Tasks & Buffer Management":
 
   asyncTeardown:
     if not rm.isNil:
+      rm.checkBudgets()
       await rm.cleanup()
 
   asyncTest "outgoing buffer management":
@@ -1299,8 +1329,13 @@ suite "Incoming Message Authorization":
     let channel = manager.channels[testChannel]
     let forgedBloom = serializeBloomFilter(channel.bloomFilter.filter).get()
     let dependency = HistoryEntry.init("fake-dependency", senderId = "bob")
-    channel.outgoingRepairBuffer["attacker-message"] = OutgoingRepairEntry(
-      outHistEntry: dependency, minTimeRepairReq: getTime()
+    check manager.addOutgoingRepair(
+      testChannel,
+      channel,
+      "attacker-message",
+      OutgoingRepairEntry(
+        outHistEntry: dependency, minTimeRepairReq: getTime()
+      ),
     )
     channel.incomingRepairBuffer["attacker-message"] = IncomingRepairEntry(
       inHistEntry: dependency, cachedMessage: @[byte(1)], minTimeRepairResp: getTime()
@@ -1478,6 +1513,7 @@ suite "Special Cases Handling":
 
   asyncTeardown:
     if not rm.isNil:
+      rm.checkBudgets()
       await rm.cleanup()
 
   asyncTest "message history limits":
@@ -1609,6 +1645,7 @@ suite "Buffer Limits":
       participantId = "alice",
       config = ReliabilityConfig.init(
         maxIncomingBufferBytes = 3 * msgSize,
+        minIncomingBufferBytesPerChannel = 0,
         maxOutgoingRepairBufferBytes = 4 * repairCost("missing0"),
       ),
     )
@@ -1618,6 +1655,7 @@ suite "Buffer Limits":
 
   asyncTeardown:
     if not rm.isNil:
+      rm.checkBudgets()
       await rm.cleanup()
 
   asyncTest "incoming buffer drops the oldest message when the byte budget is full":
@@ -1677,6 +1715,52 @@ suite "Buffer Limits":
       "g1" in rm.channels["good"].incomingBuffer
       rm.channels["evil"].incomingBuffer.len == 1
       "e2" in rm.channels["evil"].incomingBuffer
+
+  asyncTest "other channels cannot evict a channel below its reserved minimum":
+    let reserved = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(
+        maxIncomingBufferBytes = 4 * msgSize,
+        minIncomingBufferBytesPerChannel = msgSize,
+      ),
+    ).get()
+    defer:
+      reserved.checkBudgets()
+      await reserved.cleanup()
+    check (await reserved.unwrapReceivedMessage(pending("m0", @["missing0"], "good"))).isOk()
+    for i in 1 ..< 6:
+      check (
+        await reserved.unwrapReceivedMessage(pending("m" & $i, @["missing" & $i], "evil" & $i))
+      ).isOk()
+
+    check:
+      "m0" in reserved.channels["good"].incomingBuffer
+      reserved.channels["evil4"].incomingBuffer.len == 0
+      reserved.channels["evil5"].incomingBuffer.len == 0
+      reserved.incomingBufferBytes <= 4 * msgSize
+
+  asyncTest "a full repair budget drops requests of the channel using the most":
+    let fair = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(
+        maxOutgoingRepairBufferBytes = 4 * repairCost("missing0"),
+        minOutgoingRepairBufferBytesPerChannel = repairCost("missing0"),
+      ),
+    ).get()
+    defer:
+      fair.checkBudgets()
+      await fair.cleanup()
+    check (
+      await fair.unwrapReceivedMessage(
+        pending("m0", @["missing0", "missing1", "missing2", "missing3"], "evil")
+      )
+    ).isOk()
+    check (await fair.unwrapReceivedMessage(pending("m1", @["missing9"], "good"))).isOk()
+
+    check:
+      fair.channels["evil"].outgoingRepairBuffer.len == 3
+      "missing9" in fair.channels["good"].outgoingRepairBuffer
+      fair.outgoingRepairBufferBytes == 4 * repairCost("missing0")
 
   asyncTest "incoming byte budget is shared across channels":
     check (await rm.unwrapReceivedMessage(pending("a0", @["missing0"], "chanA"))).isOk()
@@ -1777,7 +1861,7 @@ suite "Buffer Limits":
     let entry = IncomingMessage.init(
       message = msg, missingDeps = toHashSet(["missing"])
     )
-    check rm.addIncoming(channel, entry).isOk()
+    check rm.addIncoming(testChannel, channel, entry).isOk()
     check not rm.addOutgoingRepair(
       testChannel,
       channel,
@@ -1812,6 +1896,16 @@ suite "Buffer Limits":
     ).get()
     defer:
       await bigBloom.cleanup()
+    check (await bigBloom.ensureChannel(testChannel)).isOk()
+    check bigBloom.addOutgoingRepair(
+      testChannel,
+      bigBloom.channels[testChannel],
+      "missing",
+      OutgoingRepairEntry(
+        outHistEntry: HistoryEntry(messageId: "missing", senderId: "mallory"),
+        minTimeRepairReq: getTime() - initDuration(seconds = 1),
+      ),
+    )
     let tooBig = await bigBloom.wrapOutgoingMessage(
       newSeq[byte](MaxMessageSize), "m0", testChannel
     )
@@ -1820,6 +1914,7 @@ suite "Buffer Limits":
       tooBig.error == SdsErrorCode.messageTooLarge
       bigBloom.channels[testChannel].outgoingBuffer.len == 0
       bigBloom.channels[testChannel].messageHistory.len == 0
+      "missing" in bigBloom.channels[testChannel].outgoingRepairBuffer
 
   asyncTest "oversized retrieval hints are not sent":
     check (await rm.wrapOutgoingMessage(@[byte(1)], "m0", testChannel)).isOk()
@@ -1969,6 +2064,7 @@ suite "Multi-Channel ReliabilityManager Tests":
 
   asyncTeardown:
     if not rm.isNil:
+      rm.checkBudgets()
       await rm.cleanup()
 
   asyncTest "can create multi-channel manager without channel ID":
@@ -2212,6 +2308,7 @@ suite "SDS-R: Repair Buffer Management":
 
   asyncTeardown:
     if not rm.isNil:
+      rm.checkBudgets()
       await rm.cleanup()
 
   asyncTest "missing deps added to outgoing repair buffer":
@@ -2333,9 +2430,14 @@ suite "SDS-R: Repair Buffer Management":
 
     # Manually add an expired repair entry
     let channel = rm.channels[testChannel]
-    channel.outgoingRepairBuffer["missing-msg"] = OutgoingRepairEntry(
-      outHistEntry: HistoryEntry(messageId: "missing-msg", senderId: "orig-sender"),
-      minTimeRepairReq: getTime() - initDuration(seconds = 10), # Already expired
+    check rm.addOutgoingRepair(
+      testChannel,
+      channel,
+      "missing-msg",
+      OutgoingRepairEntry(
+        outHistEntry: HistoryEntry(messageId: "missing-msg", senderId: "orig-sender"),
+        minTimeRepairReq: getTime() - initDuration(seconds = 10), # Already expired
+      ),
     )
 
     # Send a message — should pick up the expired repair request
@@ -2351,9 +2453,14 @@ suite "SDS-R: Repair Buffer Management":
 
   asyncTest "sync messages carry repair requests without entering content state":
     let channel = rm.channels[testChannel]
-    channel.outgoingRepairBuffer["missing-msg"] = OutgoingRepairEntry(
-      outHistEntry: HistoryEntry(messageId: "missing-msg", senderId: "orig-sender"),
-      minTimeRepairReq: getTime() - initDuration(seconds = 10),
+    check rm.addOutgoingRepair(
+      testChannel,
+      channel,
+      "missing-msg",
+      OutgoingRepairEntry(
+        outHistEntry: HistoryEntry(messageId: "missing-msg", senderId: "orig-sender"),
+        minTimeRepairReq: getTime() - initDuration(seconds = 10),
+      ),
     )
     let historyBefore = channel.messageHistory.len
     let outgoingBefore = channel.outgoingBuffer.len
@@ -2395,9 +2502,14 @@ suite "SDS-R: Repair Buffer Management":
     # All are expired; the cap is the default 3, so two should be left behind.
     let expected = ["oldest", "second", "third", "fourth", "newest"]
     for i, id in expected:
-      channel.outgoingRepairBuffer[id] = OutgoingRepairEntry(
-        outHistEntry: HistoryEntry(messageId: id, senderId: "sender"),
-        minTimeRepairReq: now - initDuration(seconds = 50 - i * 10),
+      check rm.addOutgoingRepair(
+        testChannel,
+        channel,
+        id,
+        OutgoingRepairEntry(
+          outHistEntry: HistoryEntry(messageId: id, senderId: "sender"),
+          minTimeRepairReq: now - initDuration(seconds = 50 - i * 10),
+        ),
       )
 
     let wrapped = await rm.wrapOutgoingMessage(@[byte(1)], "outbound", testChannel)
@@ -2711,9 +2823,14 @@ suite "SDS-R: Lifecycle and State":
     check (await rm.ensureChannel(testChannel)).isOk()
     let channel = rm.channels[testChannel]
 
-    channel.outgoingRepairBuffer["a"] = OutgoingRepairEntry(
-      outHistEntry: HistoryEntry(messageId: "a", senderId: "x"),
-      minTimeRepairReq: getTime(),
+    check rm.addOutgoingRepair(
+      testChannel,
+      channel,
+      "a",
+      OutgoingRepairEntry(
+        outHistEntry: HistoryEntry(messageId: "a", senderId: "x"),
+        minTimeRepairReq: getTime(),
+      ),
     )
     channel.incomingRepairBuffer["b"] = IncomingRepairEntry(
       inHistEntry: HistoryEntry(messageId: "b", senderId: "y"),
@@ -2821,6 +2938,7 @@ suite "SDS-R: Repair Sweep":
 
   asyncTeardown:
     if not rm.isNil:
+      rm.checkBudgets()
       await rm.cleanup()
 
   asyncTest "runRepairSweep fires onRepairReady for expired tResp":
@@ -2873,13 +2991,23 @@ suite "SDS-R: Repair Sweep":
 
     let channel = rm.channels[testChannel]
     let tMax = rm.config.repairTMax
-    channel.outgoingRepairBuffer["m-stale"] = OutgoingRepairEntry(
-      outHistEntry: HistoryEntry(messageId: "m-stale", senderId: "alice"),
-      minTimeRepairReq: getTime() - (tMax + tMax), # now - 2*T_max, past drop window
+    check rm.addOutgoingRepair(
+      testChannel,
+      channel,
+      "m-stale",
+      OutgoingRepairEntry(
+        outHistEntry: HistoryEntry(messageId: "m-stale", senderId: "alice"),
+        minTimeRepairReq: getTime() - (tMax + tMax), # now - 2*T_max, past drop window
+      ),
     )
-    channel.outgoingRepairBuffer["m-fresh"] = OutgoingRepairEntry(
-      outHistEntry: HistoryEntry(messageId: "m-fresh", senderId: "alice"),
-      minTimeRepairReq: getTime(),
+    check rm.addOutgoingRepair(
+      testChannel,
+      channel,
+      "m-fresh",
+      OutgoingRepairEntry(
+        outHistEntry: HistoryEntry(messageId: "m-fresh", senderId: "alice"),
+        minTimeRepairReq: getTime(),
+      ),
     )
 
     check (await rm.runRepairSweep()).isOk()

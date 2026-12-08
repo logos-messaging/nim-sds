@@ -34,7 +34,7 @@ type ChannelContext* = ref object
     ## Buffered messages oldest first; entries already removed are skipped.
   ## SDS-R buffers
   outgoingRepairBuffer*: Table[SdsMessageID, OutgoingRepairEntry]
-  outgoingRepairBytes*: int ## This channel's share of the repair budget in use.
+  outgoingRepairBufferBytes*: int ## This channel's share of the repair budget in use.
   incomingRepairBuffer*: Table[SdsMessageID, IncomingRepairEntry]
   ## R2 pending-write queue for history (see PLAN §8 + PR #72 review).
   ## When `updateHistory` fails, the failed (append, evict) batch is parked

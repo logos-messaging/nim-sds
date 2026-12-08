@@ -1,4 +1,4 @@
-import std/tables
+import std/[sets, tables]
 import chronos
 import ./sds_message_id
 import ./history_entry
@@ -38,6 +38,10 @@ type ReliabilityManager* = ref object
   incomingBufferBytes*: int
   incomingBufferSeq*: uint64
   outgoingRepairBufferBytes*: int
+  incomingEvictable*: HashSet[SdsChannelID]
+    ## Channels whose incoming bytes exceed their reserved minimum.
+  repairEvictable*: HashSet[SdsChannelID]
+    ## Channels whose repair bytes exceed their reserved minimum.
 
 proc new*(
     T: type ReliabilityManager,
