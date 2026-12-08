@@ -46,13 +46,12 @@ suite "Persistence: write → restart → read-back":
     let second = newV2Manager(store)
     check (await second.ensureChannel(testChannel)).isOk()
     check:
-      second.incomingBufferCount == 2
+      second.channels[testChannel].incomingBuffer.len == 2
       second.incomingBufferBytes == bytes
       second.outgoingRepairBufferBytes == repairBytes
 
   asyncTest "restored incoming buffer keeps its eviction order":
     let store = newInMemoryStore()
-    let config = ReliabilityConfig.init(maxIncomingBufferMessages = 2)
     proc pendingWire(i: int): seq[byte] =
       serializeMessage(
         SdsMessage.init(
@@ -65,6 +64,9 @@ suite "Persistence: write → restart → read-back":
         )
       ).get()
 
+    let config = ReliabilityConfig.init(
+      maxIncomingBufferBytes = 2 * incomingCost(deserializeMessage(pendingWire(70)).get())
+    )
     for attempt in 0 ..< 8:
       let first = newV2Manager(store, config)
       check (await first.resetReliabilityManager()).isOk()

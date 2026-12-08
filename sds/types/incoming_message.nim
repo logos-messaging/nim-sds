@@ -6,13 +6,10 @@ export sds_message_id, sds_message
 type IncomingMessage* {.requiresInit.} = object
   message*: SdsMessage
   missingDeps*: HashSet[SdsMessageID]
-  wireSize*: int ## Bytes charged to the incoming buffer budget.
-  bufferSeq*: uint64 ## Arrival order across all channels, for eviction.
+  costBytes*: int ## Estimated memory charged to the incoming buffer budget.
+  bufferSeq*: uint64 ## Arrival order, for eviction.
 
 proc init*(
-    T: type IncomingMessage,
-    message: SdsMessage,
-    missingDeps: HashSet[SdsMessageID],
-    wireSize: int = 0,
+    T: type IncomingMessage, message: SdsMessage, missingDeps: HashSet[SdsMessageID]
 ): T =
-  return T(message: message, missingDeps: missingDeps, wireSize: wireSize, bufferSeq: 0)
+  return T(message: message, missingDeps: missingDeps, costBytes: 0, bufferSeq: 0)

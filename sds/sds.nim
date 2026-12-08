@@ -422,7 +422,7 @@ proc unwrapReceivedMessage*(
 ] {.async: (raises: []).} =
   ## Decodes and optionally authorizes before processing reliability metadata.
   if message.len > MaxMessageSize + MaxMessageMetadataSize or
-      message.len > rm.config.maxIncomingBufferBytes:
+      message.len > rm.config.maxIncomingBufferBytesPerChannel:
     return err(SdsErrorCode.messageTooLarge)
   try:
     let channelId = extractChannelId(message).valueOr:
@@ -430,7 +430,8 @@ proc unwrapReceivedMessage*(
 
     let msg = deserializeMessage(message).valueOr:
       return err(SdsErrorCode.notSds)
-    if msg.content.len > MaxMessageSize or not msg.hasValidFieldLengths():
+    if msg.content.len > MaxMessageSize or not msg.hasValidFieldLengths() or
+        incomingCost(msg) > rm.config.maxIncomingBufferBytesPerChannel:
       return err(SdsErrorCode.messageTooLarge)
 
     if not rm.authorizer.authorize.isNil():
@@ -532,7 +533,6 @@ proc unwrapReceivedMessage*(
           IncomingMessage.init(
             message = msg,
             missingDeps = initHashSet[SdsMessageID](),
-            wireSize = message.len,
           )
         # Phase 2B: in-memory insert only; op-end trySaveMeta covers it.
         evictedFrom = rm.addIncoming(channel, entry).valueOr:
@@ -556,7 +556,6 @@ proc unwrapReceivedMessage*(
       let entry = IncomingMessage.init(
         message = msg,
         missingDeps = missingDeps.getMessageIds().toHashSet(),
-        wireSize = message.len,
       )
       # Phase 2B: in-memory insert only; op-end trySaveMeta covers it.
       evictedFrom = rm.addIncoming(channel, entry).valueOr:

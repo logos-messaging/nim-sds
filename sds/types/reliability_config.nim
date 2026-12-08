@@ -14,7 +14,7 @@ const
   DefaultMaxRepairRequests* = 3
   DefaultRepairSweepInterval* = initDuration(seconds = 5)
   DefaultMaxIncomingBufferBytes* = 32 * 1024 * 1024
-  DefaultMaxIncomingBufferMessages* = 10_000
+  DefaultMaxIncomingBufferBytesPerChannel* = 8 * 1024 * 1024
   DefaultMaxOutgoingRepairBufferBytes* = 1024 * 1024
   DefaultMaxOutgoingRepairBufferBytesPerChannel* = 64 * 1024
   MaxMessageSize* = 1024 * 1024 # 1 MB
@@ -24,7 +24,10 @@ const
   MaxHistoryEntries* = 256
   MaxSenderIdLength* = 256
   MaxRetrievalHintLength* = 1024
-  RepairEntryOverhead* = 64
+  AllocationOverheadBytes* = 48
+    ## Estimated heap cost of one string or seq beyond its payload.
+  EntryOverheadBytes* = 256
+    ## Estimated cost of one buffer entry beyond its fields: object and table slot.
 
 import ./rolling_bloom_filter
 export rolling_bloom_filter
@@ -45,10 +48,11 @@ type ReliabilityConfig* {.requiresInit.} = object
   maxRepairRequests*: int
   repairSweepInterval*: Duration
   maxIncomingBufferBytes*: int
-    ## Wire bytes of messages buffered for missing dependencies, across all
-    ## channels. The oldest buffered message is dropped past this.
-  maxIncomingBufferMessages*: int
-    ## Messages buffered for missing dependencies, across all channels.
+    ## Estimated memory of messages buffered for missing dependencies, across
+    ## all channels. Past this, the largest channel drops its oldest message.
+  maxIncomingBufferBytesPerChannel*: int
+    ## Share of `maxIncomingBufferBytes` one channel may use. Past this, the
+    ## channel drops its oldest message.
   maxOutgoingRepairBufferBytes*: int
     ## Bytes of missing dependencies queued for SDS-R repair, across all
     ## channels. New ones are skipped past this.
@@ -71,7 +75,7 @@ proc init*(
     maxRepairRequests: int = DefaultMaxRepairRequests,
     repairSweepInterval: Duration = DefaultRepairSweepInterval,
     maxIncomingBufferBytes: int = DefaultMaxIncomingBufferBytes,
-    maxIncomingBufferMessages: int = DefaultMaxIncomingBufferMessages,
+    maxIncomingBufferBytesPerChannel: int = DefaultMaxIncomingBufferBytesPerChannel,
     maxOutgoingRepairBufferBytes: int = DefaultMaxOutgoingRepairBufferBytes,
     maxOutgoingRepairBufferBytesPerChannel: int =
       DefaultMaxOutgoingRepairBufferBytesPerChannel,
@@ -106,7 +110,8 @@ proc init*(
     maxRepairRequests: min(maxRepairRequests, MaxHistoryEntries),
     repairSweepInterval: repairSweepInterval,
     maxIncomingBufferBytes: maxIncomingBufferBytes,
-    maxIncomingBufferMessages: max(maxIncomingBufferMessages, 1),
+    maxIncomingBufferBytesPerChannel:
+      min(maxIncomingBufferBytesPerChannel, maxIncomingBufferBytes),
     maxOutgoingRepairBufferBytes: maxOutgoingRepairBufferBytes,
     maxOutgoingRepairBufferBytesPerChannel: maxOutgoingRepairBufferBytesPerChannel,
   )

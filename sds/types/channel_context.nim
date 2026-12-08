@@ -1,4 +1,4 @@
-import std/[sets, tables, times]
+import std/[deques, sets, tables, times]
 import ./sds_message_id
 import ./sds_message
 import ./rolling_bloom_filter
@@ -8,6 +8,8 @@ import ./repair_entry
 export
   sds_message_id, sds_message, rolling_bloom_filter, unacknowledged_message,
   incoming_message, repair_entry
+
+type IncomingRef* = tuple[bufferSeq: uint64, messageId: SdsMessageID]
 
 type ChannelContext* = ref object
   lamportTimestamp*: int64
@@ -27,6 +29,9 @@ type ChannelContext* = ref object
   bloomFilter*: RollingBloomFilter
   outgoingBuffer*: seq[UnacknowledgedMessage]
   incomingBuffer*: Table[SdsMessageID, IncomingMessage]
+  incomingBufferBytes*: int ## This channel's share of the incoming budget in use.
+  incomingOrder*: Deque[IncomingRef]
+    ## Buffered messages oldest first; entries already removed are skipped.
   ## SDS-R buffers
   outgoingRepairBuffer*: Table[SdsMessageID, OutgoingRepairEntry]
   outgoingRepairBytes*: int ## This channel's share of the repair budget in use.
@@ -67,6 +72,7 @@ proc new*(T: type ChannelContext, bloomFilter: RollingBloomFilter): T =
     bloomFilter: bloomFilter,
     outgoingBuffer: @[],
     incomingBuffer: initTable[SdsMessageID, IncomingMessage](),
+    incomingOrder: initDeque[IncomingRef](),
     outgoingRepairBuffer: initTable[SdsMessageID, OutgoingRepairEntry](),
     incomingRepairBuffer: initTable[SdsMessageID, IncomingRepairEntry](),
     pendingHistoryAppends: initOrderedSet[SdsMessageID](),

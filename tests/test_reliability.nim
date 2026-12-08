@@ -1589,12 +1589,20 @@ proc pending(
     )
   ).get()
 
+proc cost(wire: seq[byte]): int =
+  incomingCost(deserializeMessage(wire).get())
+
 proc repairCost(id: string, sender = "mallory"): int =
-  id.len + sender.len + RepairEntryOverhead
+  repairCost(
+    OutgoingRepairEntry(
+      outHistEntry: HistoryEntry(messageId: id, senderId: sender),
+      minTimeRepairReq: getTime(),
+    )
+  )
 
 suite "Buffer Limits":
   var rm: ReliabilityManager
-  let msgSize = pending("m0", @["missing0"]).len
+  let msgSize = cost(pending("m0", @["missing0"]))
 
   asyncSetup:
     let rmResult = newReliabilityManager(
@@ -1623,7 +1631,7 @@ suite "Buffer Limits":
       "m1" notin buffer
       "m4" in buffer
       rm.incomingBufferBytes == 3 * msgSize
-      rm.incomingBufferCount == 3
+      rm.channels[testChannel].incomingBufferBytes == 3 * msgSize
 
     check (await rm.markDependenciesMet(@["missing4"], testChannel)).isOk()
     check:
@@ -1631,18 +1639,44 @@ suite "Buffer Limits":
       "m4" in rm.channels[testChannel].messageHistory
       rm.incomingBufferBytes == 2 * msgSize
 
-  asyncTest "incoming buffer message cap drops the oldest message":
-    let capped = newReliabilityManager(
+  asyncTest "incoming buffer is charged for memory, not wire size":
+    let wire = pending("m0", @["missing0"])
+    check (await rm.unwrapReceivedMessage(wire)).isOk()
+    check:
+      rm.incomingBufferBytes == cost(wire)
+      cost(wire) > 10 * wire.len
+
+  asyncTest "one channel cannot use more than its share of the incoming budget":
+    let shared = newReliabilityManager(
       participantId = "alice",
-      config = ReliabilityConfig.init(maxIncomingBufferMessages = 2),
+      config = ReliabilityConfig.init(
+        maxIncomingBufferBytes = 4 * msgSize,
+        maxIncomingBufferBytesPerChannel = 2 * msgSize,
+      ),
     ).get()
     defer:
-      await capped.cleanup()
+      await shared.cleanup()
+    check (await shared.unwrapReceivedMessage(pending("g0", @["missing0"], "good"))).isOk()
     for i in 0 ..< 4:
-      check (await capped.unwrapReceivedMessage(pending("m" & $i, @["missing" & $i]))).isOk()
+      check (await shared.unwrapReceivedMessage(pending("e" & $i, @["missing" & $i], "evil"))).isOk()
+
     check:
-      capped.incomingBufferCount == 2
-      "m3" in capped.channels[testChannel].incomingBuffer
+      "g0" in shared.channels["good"].incomingBuffer
+      shared.channels["evil"].incomingBuffer.len == 2
+      "e3" in shared.channels["evil"].incomingBuffer
+      shared.channels["evil"].incomingBufferBytes <= 2 * msgSize
+
+  asyncTest "a full budget evicts from the channel using the most":
+    check (await rm.unwrapReceivedMessage(pending("g0", @["missing0"], "good"))).isOk()
+    for i in 0 ..< 3:
+      check (await rm.unwrapReceivedMessage(pending("e" & $i, @["missing" & $i], "evil"))).isOk()
+    check (await rm.unwrapReceivedMessage(pending("g1", @["missing1"], "good"))).isOk()
+
+    check:
+      "g0" in rm.channels["good"].incomingBuffer
+      "g1" in rm.channels["good"].incomingBuffer
+      rm.channels["evil"].incomingBuffer.len == 1
+      "e2" in rm.channels["evil"].incomingBuffer
 
   asyncTest "incoming byte budget is shared across channels":
     check (await rm.unwrapReceivedMessage(pending("a0", @["missing0"], "chanA"))).isOk()
@@ -1651,10 +1685,9 @@ suite "Buffer Limits":
     check (await rm.unwrapReceivedMessage(pending("b1", @["missing3"], "chanB"))).isOk()
 
     check:
-      rm.incomingBufferCount == 3
       rm.incomingBufferBytes ==
-        pending("a1", @["missing1"], "chanA").len +
-        pending("b0", @["missing2"], "chanB").len + pending("b1", @["missing3"], "chanB").len
+        cost(pending("a1", @["missing1"], "chanA")) +
+        cost(pending("b0", @["missing2"], "chanB")) + cost(pending("b1", @["missing3"], "chanB"))
       "a0" notin rm.channels["chanA"].incomingBuffer
       "a1" in rm.channels["chanA"].incomingBuffer
       rm.channels["chanB"].incomingBuffer.len == 2
@@ -1664,7 +1697,6 @@ suite "Buffer Limits":
     check (await rm.markDependenciesMet(@["missing0"], testChannel)).isOk()
     check:
       rm.incomingBufferBytes == 0
-      rm.incomingBufferCount == 0
       rm.outgoingRepairBufferBytes == 0
 
     check (await rm.unwrapReceivedMessage(pending("m1", @["d1"]))).isOk()
@@ -1672,7 +1704,6 @@ suite "Buffer Limits":
     check:
       "m1" in rm.channels[testChannel].messageHistory
       rm.incomingBufferBytes == 0
-      rm.incomingBufferCount == 0
       rm.outgoingRepairBufferBytes == 0
 
     check (await rm.unwrapReceivedMessage(pending("m2", @["missing2"], "other"))).isOk()
@@ -1685,7 +1716,6 @@ suite "Buffer Limits":
     check (await rm.resetReliabilityManager()).isOk()
     check:
       rm.incomingBufferBytes == 0
-      rm.incomingBufferCount == 0
       rm.outgoingRepairBufferBytes == 0
 
   asyncTest "outgoing repair buffer stops growing when the byte budget is full":
@@ -1745,7 +1775,7 @@ suite "Buffer Limits":
       bloomFilter = @[],
     )
     let entry = IncomingMessage.init(
-      message = msg, missingDeps = toHashSet(["missing"]), wireSize = 10
+      message = msg, missingDeps = toHashSet(["missing"])
     )
     check rm.addIncoming(channel, entry).isOk()
     check not rm.addOutgoingRepair(
@@ -1755,7 +1785,6 @@ suite "Buffer Limits":
       OutgoingRepairEntry(outHistEntry: msg.causalHistory[0], minTimeRepairReq: getTime()),
     )
     check:
-      rm.incomingBufferCount == 0
       rm.incomingBufferBytes == 0
       rm.outgoingRepairBufferBytes == 0
 
@@ -1874,7 +1903,6 @@ suite "Buffer Limits":
         res.error == SdsErrorCode.messageTooLarge
 
     check:
-      rm.incomingBufferCount == 0
       rm.outgoingRepairBufferBytes == 0
       rm.channels.len == 1
 
