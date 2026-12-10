@@ -404,6 +404,27 @@ proc queueMissingRepairs(
           messageId = dep.messageId
         return
 
+proc needsBuffering(
+    rm: ReliabilityManager,
+    msg: SdsMessage,
+    channelId: SdsChannelID,
+    channel: ChannelContext,
+): bool =
+  ## Whether a content message would go to the incoming buffer: a causal
+  ## dependency is missing or is itself still buffered.
+  if rm.checkDependencies(msg.causalHistory, channelId).len > 0:
+    return true
+  for dep in msg.causalHistory:
+    if dep.messageId in channel.incomingBuffer:
+      return true
+  false
+
+proc markReceived(channel: ChannelContext, msgId: SdsMessageID) =
+  ## Adds a received content message to our bloom filter, which acknowledges
+  ## it to its sender. Done only once the message is kept.
+  channel.bloomFilter.add(msgId)
+  channel.markSyncSummaryChanged()
+
 proc unwrapReceivedMessage*(
     rm: ReliabilityManager,
     message: seq[byte],
@@ -449,6 +470,17 @@ proc unwrapReceivedMessage*(
       return err(error)
     channel.lastSyncActivity = getTime()
 
+    # Admission: a message that would need buffering but cannot fit is
+    # rejected before any state changes, so it is not acknowledged through our
+    # bloom filter and its sender resends it.
+    if not isSync and msg.messageId notin channel.messageHistory and
+        msg.messageId notin channel.incomingBuffer and
+        rm.needsBuffering(msg, channelId, channel) and
+        not rm.canBufferIncoming(channelId, incomingCost(msg)):
+      debug "Incoming buffer full, rejecting message",
+        channelId = channelId, messageId = msg.messageId
+      return err(SdsErrorCode.bufferFull)
+
     # SDS-R: opportunistic repair-buffer cleanup — applies to duplicates too,
     # so rebroadcasts cancel redundant responses on peers that already have the message.
     # Phase 2B: in-memory deletes only; op-end trySaveMeta covers it.
@@ -464,10 +496,6 @@ proc unwrapReceivedMessage*(
       await rm.trySaveMeta(channelId, channel)
       await rm.tryUpdateHistory(channelId)
       return ok((some(msg.content), @[], channelId))
-
-    if not isSync:
-      channel.bloomFilter.add(msg.messageId)
-      channel.markSyncSummaryChanged()
 
     (await rm.updateLamportTimestamp(msg.lamportTimestamp, channelId)).isOkOr:
       return err(error)
@@ -534,7 +562,9 @@ proc unwrapReceivedMessage*(
         # Phase 2B: in-memory insert only; op-end trySaveMeta covers it.
         evictedFrom = rm.addIncoming(channelId, channel, entry).valueOr:
           return err(error)
+        channel.markReceived(msg.messageId)
       else:
+        channel.markReceived(msg.messageId)
         (await rm.addToHistory(msg, channelId)).isOkOr:
           return err(error)
         # Unblock any buffered messages that were waiting on this one.
@@ -557,6 +587,7 @@ proc unwrapReceivedMessage*(
       # Phase 2B: in-memory insert only; op-end trySaveMeta covers it.
       evictedFrom = rm.addIncoming(channelId, channel, entry).valueOr:
         return err(error)
+      channel.markReceived(msg.messageId)
       if not rm.onMissingDependencies.isNil():
         {.cast(raises: []).}:
           rm.onMissingDependencies(msg.messageId, missingDeps, channelId)
@@ -712,16 +743,51 @@ proc checkUnacknowledgedMessages(
       channelId = channelId, msg = getCurrentExceptionMsg()
     err(SdsErrorCode.internalError)
 
+proc expireIncomingBuffer(
+    rm: ReliabilityManager, channelId: SdsChannelID
+): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
+  ## Drops buffered messages older than `maxIncomingBufferAge`: their missing
+  ## dependencies are treated as irretrievably lost, as the SDS spec allows.
+  if rm.config.maxIncomingBufferAge <= initDuration():
+    return ok()
+  try:
+    await rm.lock.acquire()
+    try:
+      let channel = rm.channels.getOrDefault(channelId)
+      if channel.isNil():
+        return ok()
+      let now = getTime()
+      var expired: seq[SdsMessageID]
+      for msgId, entry in channel.incomingBuffer:
+        if now - entry.bufferedAt > rm.config.maxIncomingBufferAge:
+          expired.add(msgId)
+      if expired.len == 0:
+        return ok()
+      for msgId in expired:
+        info "Dropping buffered message, its dependencies are irretrievably lost",
+          channelId = channelId, messageId = msgId
+        rm.removeIncoming(channelId, channel, msgId)
+      await rm.trySaveMeta(channelId, channel)
+      ok()
+    finally:
+      rm.lock.release()
+  except CatchableError:
+    error "Failed to expire buffered messages",
+      channelId = channelId, msg = getCurrentExceptionMsg()
+    err(SdsErrorCode.internalError)
+
 proc runBufferSweep*(
     rm: ReliabilityManager
 ): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
-  ## Runs one pass of the outgoing-message and bloom-filter maintenance sweep.
+  ## Runs one pass of the outgoing-message, incoming-buffer and bloom-filter
+  ## maintenance sweep.
   try:
     for channelId, channel in rm.channels:
       # Background maintenance has no caller to return to: a persistence
       # error is logged (by reliabilityErr) and the sweep continues; the
       # next tick retries.
       discard await rm.checkUnacknowledgedMessages(channelId)
+      discard await rm.expireIncomingBuffer(channelId)
       await rm.cleanBloomFilter(channelId)
     ok()
   except CatchableError:

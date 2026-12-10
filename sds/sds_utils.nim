@@ -117,6 +117,22 @@ proc evictOldestIncoming(
       return true
   false
 
+proc canBufferIncoming*(
+    rm: ReliabilityManager, channelId: SdsChannelID, cost: int
+): bool =
+  ## Whether `addIncoming` can make room for a message of `cost` bytes in
+  ## `channelId`: it fits the channel's share, and the shared budget has room
+  ## once every channel is evicted down to its reserved minimum and this one
+  ## is emptied. Changes nothing.
+  if cost > rm.config.maxIncomingBufferBytesPerChannel:
+    return false
+  var reserved = 0
+  for id, channel in rm.channels:
+    if id != channelId:
+      reserved +=
+        min(channel.incomingBufferBytes, rm.config.minIncomingBufferBytesPerChannel)
+  reserved + cost <= rm.config.maxIncomingBufferBytes
+
 proc addIncoming*(
     rm: ReliabilityManager,
     channelId: SdsChannelID,
@@ -125,37 +141,40 @@ proc addIncoming*(
 ): Result[seq[SdsChannelID], SdsErrorCode] =
   ## Buffers a message. Past the channel's share it drops the channel's oldest
   ## message. Past the shared budget it drops the oldest message of the channel
-  ## using the most above its reserved minimum, then of this channel; if that
-  ## cannot make room, the message is not buffered. Returns the channels
-  ## evicted from. A message that is already buffered, or whose channel was
-  ## removed, is left as is.
+  ## using the most above its reserved minimum, or else of this channel.
+  ## Returns `bufferFull`, evicting nothing, when `canBufferIncoming` says no
+  ## room can be made. Returns the channels evicted from. A message that is
+  ## already buffered, or whose channel was removed, is left as is.
+  ## An evicted message is treated as irretrievably lost. It was already
+  ## acknowledged through our bloom filter, so only SDS-R can recover it.
   let msgId = entry.message.messageId
   if not rm.isRegistered(channelId, channel) or msgId in channel.incomingBuffer:
     return ok(newSeq[SdsChannelID]())
   let cost = incomingCost(entry.message)
   if cost > rm.config.maxIncomingBufferBytesPerChannel:
     return err(SdsErrorCode.messageTooLarge)
+  if not rm.canBufferIncoming(channelId, cost):
+    debug "Incoming buffer budget exhausted, not buffering message",
+      channelId = channelId, messageId = msgId
+    return err(SdsErrorCode.bufferFull)
   var evictedFrom: seq[SdsChannelID]
   while channel.incomingBufferBytes + cost > rm.config.maxIncomingBufferBytesPerChannel and
       rm.evictOldestIncoming(channelId, channel):
     if channelId notin evictedFrom:
       evictedFrom.add(channelId)
   while rm.incomingBufferBytes + cost > rm.config.maxIncomingBufferBytes:
-    var (victimId, victim) = rm.largestOf(rm.incomingEvictable, incoming = true).valueOr:
+    let (victimId, victim) = rm.largestOf(rm.incomingEvictable, incoming = true).valueOr:
       (channelId, channel)
-    if victim == channel and
-        rm.config.maxIncomingBufferBytes - rm.incomingBufferBytes +
-          channel.incomingBufferBytes < cost:
-      warn "Incoming buffer budget exhausted, not buffering message",
-        channelId = channelId, messageId = msgId
-      return ok(evictedFrom)
+    # canBufferIncoming guarantees room: other channels are evicted only above
+    # their minimum, and this channel can be emptied.
     if not rm.evictOldestIncoming(victimId, victim):
-      return ok(evictedFrom)
+      return err(SdsErrorCode.internalError)
     if victimId notin evictedFrom:
       evictedFrom.add(victimId)
   var buffered = entry
   buffered.costBytes = cost
   buffered.bufferSeq = rm.incomingBufferSeq
+  buffered.bufferedAt = getTime()
   inc rm.incomingBufferSeq
   channel.incomingBuffer[msgId] = buffered
   channel.incomingOrder.addLast((buffered.bufferSeq, msgId))

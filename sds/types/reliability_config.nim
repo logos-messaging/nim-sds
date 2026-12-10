@@ -19,6 +19,7 @@ const
   DefaultMaxOutgoingRepairBufferBytes* = 4 * 1024 * 1024
   DefaultMaxOutgoingRepairBufferBytesPerChannel* = 256 * 1024
   DefaultMinOutgoingRepairBufferBytesPerChannel* = 32 * 1024
+  DefaultMaxIncomingBufferAge* = initDuration(minutes = 10)
   MaxMessageSize* = 1024 * 1024 # 1 MB
   MaxMessageMetadataSize* = 64 * 1024
   MaxMessageIdLength* = 128
@@ -64,6 +65,9 @@ type ReliabilityConfig* {.requiresInit.} = object
   maxOutgoingRepairBufferBytesPerChannel*: int
     ## Share of `maxOutgoingRepairBufferBytes` one channel may use.
   minOutgoingRepairBufferBytesPerChannel*: int
+  maxIncomingBufferAge*: Duration
+    ## How long a message may wait for missing dependencies before they are
+    ## treated as irretrievably lost and it is dropped. Zero disables it.
     ## Bytes of a channel's repair requests that other channels cannot evict.
 
 proc init*(
@@ -89,6 +93,7 @@ proc init*(
       DefaultMaxOutgoingRepairBufferBytesPerChannel,
     minOutgoingRepairBufferBytesPerChannel: int =
       DefaultMinOutgoingRepairBufferBytesPerChannel,
+    maxIncomingBufferAge: Duration = DefaultMaxIncomingBufferAge,
 ): T =
   # Bloom is rebuilt by replaying messageHistory on restart and is also the
   # outgoing summary peers see. A bloom smaller than the log causes continuous
@@ -132,4 +137,5 @@ proc init*(
     maxOutgoingRepairBufferBytesPerChannel: repairShare,
     minOutgoingRepairBufferBytesPerChannel:
       clamp(minOutgoingRepairBufferBytesPerChannel, 0, repairShare),
+    maxIncomingBufferAge: maxIncomingBufferAge,
   )

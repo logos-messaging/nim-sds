@@ -1728,16 +1728,87 @@ suite "Buffer Limits":
       reserved.checkBudgets()
       await reserved.cleanup()
     check (await reserved.unwrapReceivedMessage(pending("m0", @["missing0"], "good"))).isOk()
-    for i in 1 ..< 6:
+    for i in 1 ..< 4:
       check (
         await reserved.unwrapReceivedMessage(pending("m" & $i, @["missing" & $i], "evil" & $i))
       ).isOk()
+    for i in 4 ..< 6:
+      let res = await reserved.unwrapReceivedMessage(
+        pending("m" & $i, @["missing" & $i], "evil" & $i)
+      )
+      check:
+        res.isErr()
+        res.error == SdsErrorCode.bufferFull
 
     check:
       "m0" in reserved.channels["good"].incomingBuffer
       reserved.channels["evil4"].incomingBuffer.len == 0
       reserved.channels["evil5"].incomingBuffer.len == 0
       reserved.incomingBufferBytes <= 4 * msgSize
+
+  asyncTest "a message rejected for a full buffer leaves no trace and is kept when resent":
+    let full = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(
+        maxIncomingBufferBytes = 2 * msgSize,
+        minIncomingBufferBytesPerChannel = msgSize,
+      ),
+    ).get()
+    defer:
+      full.checkBudgets()
+      await full.cleanup()
+    for i in 0 ..< 2:
+      check (
+        await full.unwrapReceivedMessage(pending("m" & $i, @["missing" & $i], "pin" & $i))
+      ).isOk()
+
+    let rejected = await full.unwrapReceivedMessage(pending("m2", @["missing2"], "honest"))
+    check:
+      rejected.isErr()
+      rejected.error == SdsErrorCode.bufferFull
+    let honest = full.channels["honest"]
+    check:
+      not honest.bloomFilter.contains("m2")
+      honest.lamportTimestamp == 0
+      honest.incomingBuffer.len == 0
+      honest.outgoingRepairBuffer.len == 0
+
+    check (await full.removeChannel("pin0")).isOk()
+    check (await full.unwrapReceivedMessage(pending("m2", @["missing2"], "honest"))).isOk()
+    check:
+      "m2" in honest.incomingBuffer
+      honest.bloomFilter.contains("m2")
+
+  asyncTest "buffered messages older than maxIncomingBufferAge are dropped":
+    let aging = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(maxIncomingBufferAge = initDuration(milliseconds = 50)),
+    ).get()
+    defer:
+      aging.checkBudgets()
+      await aging.cleanup()
+    check (await aging.unwrapReceivedMessage(pending("old", @["missing0"]))).isOk()
+    await sleepAsync(chronos.milliseconds(100))
+    check (await aging.unwrapReceivedMessage(pending("new", @["missing1"]))).isOk()
+    check (await aging.runBufferSweep()).isOk()
+
+    let channel = aging.channels[testChannel]
+    check:
+      "old" notin channel.incomingBuffer
+      "new" in channel.incomingBuffer
+      aging.incomingBufferBytes == channel.incomingBufferBytes
+
+  asyncTest "a zero maxIncomingBufferAge keeps buffered messages":
+    let keep = newReliabilityManager(
+      participantId = "alice",
+      config = ReliabilityConfig.init(maxIncomingBufferAge = initDuration()),
+    ).get()
+    defer:
+      keep.checkBudgets()
+      await keep.cleanup()
+    check (await keep.unwrapReceivedMessage(pending("old", @["missing0"]))).isOk()
+    check (await keep.runBufferSweep()).isOk()
+    check "old" in keep.channels[testChannel].incomingBuffer
 
   asyncTest "a full repair budget drops requests of the channel using the most":
     let fair = newReliabilityManager(
