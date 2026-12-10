@@ -174,7 +174,6 @@ proc addIncoming*(
   var buffered = entry
   buffered.costBytes = cost
   buffered.bufferSeq = rm.incomingBufferSeq
-  buffered.bufferedAt = getTime()
   inc rm.incomingBufferSeq
   channel.incomingBuffer[msgId] = buffered
   channel.incomingOrder.addLast((buffered.bufferSeq, msgId))

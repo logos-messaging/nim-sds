@@ -743,51 +743,16 @@ proc checkUnacknowledgedMessages(
       channelId = channelId, msg = getCurrentExceptionMsg()
     err(SdsErrorCode.internalError)
 
-proc expireIncomingBuffer(
-    rm: ReliabilityManager, channelId: SdsChannelID
-): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
-  ## Drops buffered messages older than `maxIncomingBufferAge`: their missing
-  ## dependencies are treated as irretrievably lost, as the SDS spec allows.
-  if rm.config.maxIncomingBufferAge <= initDuration():
-    return ok()
-  try:
-    await rm.lock.acquire()
-    try:
-      let channel = rm.channels.getOrDefault(channelId)
-      if channel.isNil():
-        return ok()
-      let now = getTime()
-      var expired: seq[SdsMessageID]
-      for msgId, entry in channel.incomingBuffer:
-        if now - entry.bufferedAt > rm.config.maxIncomingBufferAge:
-          expired.add(msgId)
-      if expired.len == 0:
-        return ok()
-      for msgId in expired:
-        info "Dropping buffered message, its dependencies are irretrievably lost",
-          channelId = channelId, messageId = msgId
-        rm.removeIncoming(channelId, channel, msgId)
-      await rm.trySaveMeta(channelId, channel)
-      ok()
-    finally:
-      rm.lock.release()
-  except CatchableError:
-    error "Failed to expire buffered messages",
-      channelId = channelId, msg = getCurrentExceptionMsg()
-    err(SdsErrorCode.internalError)
-
 proc runBufferSweep*(
     rm: ReliabilityManager
 ): Future[Result[void, SdsErrorCode]] {.async: (raises: []).} =
-  ## Runs one pass of the outgoing-message, incoming-buffer and bloom-filter
-  ## maintenance sweep.
+  ## Runs one pass of the outgoing-message and bloom-filter maintenance sweep.
   try:
     for channelId, channel in rm.channels:
       # Background maintenance has no caller to return to: a persistence
       # error is logged (by reliabilityErr) and the sweep continues; the
       # next tick retries.
       discard await rm.checkUnacknowledgedMessages(channelId)
-      discard await rm.expireIncomingBuffer(channelId)
       await rm.cleanBloomFilter(channelId)
     ok()
   except CatchableError:

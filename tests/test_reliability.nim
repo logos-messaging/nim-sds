@@ -1779,37 +1779,6 @@ suite "Buffer Limits":
       "m2" in honest.incomingBuffer
       honest.bloomFilter.contains("m2")
 
-  asyncTest "buffered messages older than maxIncomingBufferAge are dropped":
-    let aging = newReliabilityManager(
-      participantId = "alice",
-      config = ReliabilityConfig.init(maxIncomingBufferAge = initDuration(milliseconds = 50)),
-    ).get()
-    defer:
-      aging.checkBudgets()
-      await aging.cleanup()
-    check (await aging.unwrapReceivedMessage(pending("old", @["missing0"]))).isOk()
-    await sleepAsync(chronos.milliseconds(100))
-    check (await aging.unwrapReceivedMessage(pending("new", @["missing1"]))).isOk()
-    check (await aging.runBufferSweep()).isOk()
-
-    let channel = aging.channels[testChannel]
-    check:
-      "old" notin channel.incomingBuffer
-      "new" in channel.incomingBuffer
-      aging.incomingBufferBytes == channel.incomingBufferBytes
-
-  asyncTest "a zero maxIncomingBufferAge keeps buffered messages":
-    let keep = newReliabilityManager(
-      participantId = "alice",
-      config = ReliabilityConfig.init(maxIncomingBufferAge = initDuration()),
-    ).get()
-    defer:
-      keep.checkBudgets()
-      await keep.cleanup()
-    check (await keep.unwrapReceivedMessage(pending("old", @["missing0"]))).isOk()
-    check (await keep.runBufferSweep()).isOk()
-    check "old" in keep.channels[testChannel].incomingBuffer
-
   asyncTest "a full repair budget drops requests of the channel using the most":
     let fair = newReliabilityManager(
       participantId = "alice",
