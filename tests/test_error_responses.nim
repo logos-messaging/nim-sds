@@ -27,6 +27,7 @@ suite "libsds error responses":
       SdsErrorCode.authorizationFailed: "authorization_failed",
       SdsErrorCode.channelLoadCorrupt: "channel_load_corrupt",
       SdsErrorCode.notSds: "not_sds",
+      SdsErrorCode.bufferFull: "buffer_full",
     ]
 
     for error in SdsErrorCode:

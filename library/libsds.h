@@ -54,6 +54,9 @@ extern "C" {
 //   invalid_argument       An argument is invalid, for example an empty message,
 //                          an empty channel ID or a negative syncMessageIntervalMs.
 //   message_too_large      The message to wrap exceeds the maximum size.
+//   buffer_full            The unwrapped message needs buffering for missing
+//                          dependencies and the incoming buffer has no room.
+//                          It was not processed; the sender resends it.
 //   persistence_error      The persistence callback returned RET_ERR.
 //   serialization_error    SDS could not encode a message or its metadata.
 //   deserialization_error  SDS could not decode data other than an unwrapped

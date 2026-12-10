@@ -10,6 +10,13 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    # setup-nimble-action unpacks Nimble with unzip, which newer Windows
+    # runner images no longer ship.
+    - name: Install unzip
+      if: runner.os == 'Windows'
+      shell: bash
+      run: command -v unzip || choco install unzip --no-progress -y
+
     # The Nimble bundled with Nim resolves installDirs against srcDir, so a
     # dependent that installs this package gets no library/.
     - uses: nim-lang/setup-nimble-action@v2

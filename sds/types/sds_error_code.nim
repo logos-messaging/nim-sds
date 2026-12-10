@@ -14,3 +14,6 @@ type SdsErrorCode* {.pure.} = enum
   channelLoadCorrupt = "channel_load_corrupt"
     ## Persisted channel data could not be decoded.
   notSds = "not_sds" ## The payload is not an SDS message.
+  bufferFull = "buffer_full"
+    ## The message needs buffering for missing dependencies and the incoming
+    ## buffer has no room for it. It was not processed; the sender resends it.
