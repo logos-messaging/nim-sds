@@ -12,7 +12,8 @@ installDirs = @["library", "sds"]
 
 # Dependencies
 requires "nim >= 2.2.6"
-# nimble.lock pins the untagged chronos commit nim-ffi needs; a pin here breaks dependents.
+# nim-ffi needs chronos >= 4.6.0 (closeThreadDispatcher), which nimble.lock pins.
+# A bound here breaks the dependents that cannot take 4.6.0 yet.
 requires "chronos"
 requires "protobuf_serialization >= 0.5.0"
 requires "chronicles"
@@ -20,7 +21,8 @@ requires "stew"
 requires "stint"
 requires "metrics"
 requires "results"
-requires "https://github.com/logos-messaging/nim-ffi#d98f77141de9c95c0c543d191a79aee18e7536a4"
+# v0.4.0-rc.0
+requires "https://github.com/logos-messaging/nim-ffi#7dd42d2fad705e9334157c04cb16140109c8091c"
 
 task libsds, "Build the shared library and its headers into build/":
   selfExec "c library/libsds.nim"

@@ -12,8 +12,8 @@
 
   bearssl = pkgs.fetchgit {
     url = "https://github.com/status-im/nim-bearssl";
-    rev = "b6c9a38964a574f6bc51f69efaf8fb2fedea905e";
-    sha256 = "0cv4g2l1pk97qgyy53nqyabpnayr8qx6fw35vjs08zs6af05c4fm";
+    rev = "38a5622be728fb083f6fe55c124502995b2f4e3d";
+    sha256 = "1adk164l8xk3mdxcqfic9man7bmbl90bsvgkpfdyhif0v2ffy1lw";
     fetchSubmodules = true;
   };
 
@@ -61,8 +61,8 @@
 
   chronos = pkgs.fetchgit {
     url = "https://github.com/status-im/nim-chronos";
-    rev = "0de7b335d0ad5557ad5ba71a4b7662f7b201750e";
-    sha256 = "1g2aml18f47qayg8ckl38l6i3dmvxdz2zcjf0gxim9dzzs0kam0m";
+    rev = "4df99a511ad12ee90fe758004c22d9e6fac83e60";
+    sha256 = "0jgmq61kdyf7aa08kczj8rwr3rc86h3yqy0fia1wl68g18lziir9";
     fetchSubmodules = true;
   };
 
@@ -117,8 +117,8 @@
 
   ffi = pkgs.fetchgit {
     url = "https://github.com/logos-messaging/nim-ffi";
-    rev = "d98f77141de9c95c0c543d191a79aee18e7536a4";
-    sha256 = "1pxlkc07146yyvxlynyzs8az8hrqnbq5ly6q385hzy9z1z3vn8im";
+    rev = "7dd42d2fad705e9334157c04cb16140109c8091c";
+    sha256 = "17r37db7wlibr0if5wa04nq0h3x0sp8kj6xagiif5kwbgmldwh36";
     fetchSubmodules = true;
   };
 
